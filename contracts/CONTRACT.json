@@ -1,7 +1,7 @@
 {
   "repo": "anuragmanoj/online-trading-engine",
   "version": 1,
-  "passes": false,
+  "passes": true,
   "safety_invariants": [
     "paper == false or omitted fails closed with LiveExecutionForbiddenError at parse and Engine::submit()",
     "zero external Rust crates in Cargo.toml",
@@ -17,32 +17,32 @@
     {
       "issue": 1,
       "name": "Domain types, validation & safety invariants",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 2,
       "name": "Core algorithm engine (L3 book & ledger)",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 3,
       "name": "STP policy, arena free-list recycling & sequence monotonicity",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 4,
       "name": "CLI NDJSON interface & Python subprocess adapter",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 5,
       "name": "Unit, edge-case & replay determinism tests",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 6,
       "name": "Reproducible benchmark harness, measured results & docs",
-      "passes": false
+      "passes": true
     }
   ]
 }
