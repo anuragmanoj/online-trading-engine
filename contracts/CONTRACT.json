@@ -1,0 +1,48 @@
+{
+  "repo": "anuragmanoj/online-trading-engine",
+  "version": 1,
+  "passes": false,
+  "safety_invariants": [
+    "paper == false or omitted fails closed with LiveExecutionForbiddenError at parse and Engine::submit()",
+    "zero external Rust crates in Cargo.toml",
+    "forbid(unsafe_code) across crate root and binary",
+    "zero f64/f32 arithmetic in price, quantity, notional, cash, or PnL paths",
+    "persistent kill_switch blocks new orders while allowing cancels",
+    "US (NYSE/NASDAQ with DST) and India (NSE/BSE) session calendars enforced via integer UTC math",
+    "exact conservation: cash + sum(cost_basis) - realized_pnl == initial_cash",
+    "byte-identical final canonical state hash between pure-Python L3 baseline and release Rust subprocess"
+  ],
+  "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --quiet && python3 benchmarks/bench.py --orders 50000 --verify",
+  "milestones": [
+    {
+      "issue": 1,
+      "name": "Domain types, validation & safety invariants",
+      "passes": false
+    },
+    {
+      "issue": 2,
+      "name": "Core algorithm engine (L3 book & ledger)",
+      "passes": false
+    },
+    {
+      "issue": 3,
+      "name": "STP policy, arena free-list recycling & sequence monotonicity",
+      "passes": false
+    },
+    {
+      "issue": 4,
+      "name": "CLI NDJSON interface & Python subprocess adapter",
+      "passes": false
+    },
+    {
+      "issue": 5,
+      "name": "Unit, edge-case & replay determinism tests",
+      "passes": false
+    },
+    {
+      "issue": 6,
+      "name": "Reproducible benchmark harness, measured results & docs",
+      "passes": false
+    }
+  ]
+}
