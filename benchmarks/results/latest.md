@@ -6,10 +6,13 @@
 
 | Runner | Events | Elapsed (s) | Orders/sec | Mean (µs) | p50 (µs) | p99 (µs) | Fills |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Pure Python (`bisect`/`deque`) | 50,000 | 0.0849 | 588,673.6 | 1.70 | 0.96 | 8.12 | 25,411 |
-| Rust NDJSON CLI (`--batch`) | 50,000 | 0.1966 | 254,284.9 | 3.93 | n/a | n/a | 25,411 |
-| Rust NDJSON CLI (interactive pipe RTT) | 5,000 | 0.0867 | 57,638.1 | 17.34 | 14.25 | 42.13 | sample |
+| Pure Python (`bisect`/`deque`, in-memory) | 50,000 | 0.0908 | 550,956.1 | 1.82 | 0.96 | 8.79 | 25,411 |
+| Rust NDJSON CLI (`--batch`, subprocess) | 50,000 | 0.0887 | 563,414.4 | 1.77 | n/a | n/a | 25,411 |
+| Rust Binary CLI (`--binary --batch`, subprocess) | 50,000 | 0.0391 | 1,278,702.9 | 0.78 | n/a | n/a | 25,411 |
+| Rust Binary CLI (`--binary --bench-native`, subprocess wall) | 50,000 | 0.0382 | 1,309,250.4 | 0.76 | n/a | n/a | 25,411 |
+| Rust In-Engine (`--binary --bench-native`, engine timer) | 50,000 | 0.01801 | 2,776,209.8 | 0.360 | n/a | n/a | 25,411 |
+| Rust NDJSON CLI (interactive pipe RTT) | 5,000 | 0.0786 | 63,588.3 | 15.72 | 12.75 | 35.71 | sample |
 
-- **End-to-end subprocess batch speedup vs pure Python:** `0.43x`
+- **Speedups vs pure Python (in-memory):** NDJSON `--batch` `1.02x` | Binary `--binary --batch` `2.32x` | Binary `--bench-native` subprocess `2.38x` | Rust in-engine matching `5.04x`
 
-> **Methodology note:** The pure-Python baseline operates on pre-parsed in-memory dicts without JSON decoding/encoding, pipe IPC, session-calendar checks, or pre-trade risk guards. The Rust runner executes end-to-end through `subprocess.run` over pipes including process spawn, NDJSON parsing, NYSE DST calendar validation, risk checks, L3 matching, atomic ledger updates, and JSON response serialization.
+> **Methodology note:** The pure-Python baseline operates on pre-parsed in-memory dicts without wire decoding, pipe IPC, session-calendar checks, or pre-trade risk guards. All Rust modes enforce the NYSE DST session calendar, pre-trade risk checks, STP `cancel_newest`, and atomic ledger accounting, and produce byte-identical canonical state and SHA-256 digests. `--binary --bench-native` separates wire decoding (`decode_ns`) and process/pipe wall time from pure in-engine matching (`engine_elapsed_ns`).

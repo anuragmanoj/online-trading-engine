@@ -9,33 +9,66 @@
   },
   "python_baseline": {
     "events": 50000,
-    "elapsed_s": 0.0849,
-    "orders_per_sec": 588673.6,
+    "elapsed_s": 0.0908,
+    "orders_per_sec": 550956.1,
     "fills": 25411,
     "p50_us": 0.96,
-    "p95_us": 5.29,
-    "p99_us": 8.12,
-    "max_us": 280.0,
+    "p95_us": 5.42,
+    "p99_us": 8.79,
+    "max_us": 377.54,
     "state_hash": "83dad3a8f8af60ef11b5c7ea9070e63ddf8fa2eabf8edad4e96e8b843060586d"
   },
   "rust_batch_subprocess": {
     "events": 50000,
-    "elapsed_s": 0.1966,
-    "orders_per_sec": 254284.9,
+    "elapsed_s": 0.0887,
+    "orders_per_sec": 563414.4,
     "fills": 25411,
-    "avg_us_per_event": 3.93,
+    "avg_us_per_event": 1.77,
+    "state_hash": "83dad3a8f8af60ef11b5c7ea9070e63ddf8fa2eabf8edad4e96e8b843060586d"
+  },
+  "rust_binary_batch_subprocess": {
+    "events": 50000,
+    "elapsed_s": 0.0391,
+    "orders_per_sec": 1278702.9,
+    "fills": 25411,
+    "avg_us_per_event": 0.78,
+    "state_hash": "83dad3a8f8af60ef11b5c7ea9070e63ddf8fa2eabf8edad4e96e8b843060586d"
+  },
+  "rust_binary_native_subprocess": {
+    "events": 50000,
+    "elapsed_s": 0.0382,
+    "orders_per_sec": 1309250.4,
+    "fills": 25411,
+    "avg_us_per_event": 0.76,
+    "decode_ms": 14.697,
+    "state_hash": "83dad3a8f8af60ef11b5c7ea9070e63ddf8fa2eabf8edad4e96e8b843060586d"
+  },
+  "rust_in_engine": {
+    "events": 50000,
+    "elapsed_s": 0.01801,
+    "engine_elapsed_ns": 18010166,
+    "decode_ns": 14696958,
+    "orders_per_sec": 2776209.8,
+    "fills": 25411,
+    "ok_count": 41545,
+    "order_not_found_count": 8455,
+    "error_count": 0,
+    "avg_us_per_event": 0.36,
     "state_hash": "83dad3a8f8af60ef11b5c7ea9070e63ddf8fa2eabf8edad4e96e8b843060586d"
   },
   "rust_interactive_rtt_sample": {
     "events": 5000,
-    "elapsed_s": 0.0867,
-    "orders_per_sec": 57638.1,
-    "p50_us": 14.25,
-    "p95_us": 23.33,
-    "p99_us": 42.13,
-    "max_us": 1323.79
+    "elapsed_s": 0.0786,
+    "orders_per_sec": 63588.3,
+    "p50_us": 12.75,
+    "p95_us": 24.38,
+    "p99_us": 35.71,
+    "max_us": 1635.08
   },
-  "batch_speedup_vs_python": 0.43,
+  "batch_speedup_vs_python": 1.02,
+  "binary_batch_speedup_vs_python": 2.32,
+  "binary_subprocess_speedup_vs_python": 2.38,
+  "in_engine_speedup_vs_python": 5.04,
   "canonical_match": true,
   "sha256_match": true
 }
