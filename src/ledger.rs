@@ -86,6 +86,11 @@ impl AccountState {
     }
 }
 
+/// Threshold above which a value triggers book backup before settlement.
+const SAFE_LEDGER_MAG: u128 = (i128::MAX as u128) / 8;
+/// Order magnitude threshold above which `qty * price` may exceed safe headroom.
+const SAFE_ORDER_MAG: u128 = 10_000_000_000_000_000_000_000; // 10^22 raw (10^14 whole units)
+
 /// Double-entry paper ledger maintaining cash, positions, VWAP cost basis, and PnL.
 #[derive(Clone, Debug)]
 pub struct Ledger {
@@ -93,6 +98,7 @@ pub struct Ledger {
     accounts: BTreeMap<u64, AccountState>,
     mark_prices: BTreeMap<SymbolId, FixedDec>,
     fill_count: u64,
+    high_magnitude: bool,
 }
 
 struct LegSnapshot {
@@ -103,12 +109,42 @@ struct LegSnapshot {
 
 impl Ledger {
     pub fn new(default_initial_cash: FixedDec) -> Self {
+        let high_magnitude = default_initial_cash.raw().unsigned_abs() > SAFE_LEDGER_MAG;
         Self {
             default_initial_cash,
             accounts: BTreeMap::new(),
             mark_prices: BTreeMap::new(),
             fill_count: 0,
+            high_magnitude,
         }
+    }
+
+    /// Returns true if settlement could overflow and the caller should snapshot the book.
+    pub fn needs_book_backup(&self, max_new_fills: usize, qty: FixedDec, price: FixedDec) -> bool {
+        self.high_magnitude
+            || u64::MAX - self.fill_count < max_new_fills as u64
+            || qty.raw().unsigned_abs() > SAFE_ORDER_MAG
+            || price.raw().unsigned_abs() > SAFE_ORDER_MAG
+    }
+
+    /// Seeds an account state directly while keeping overflow tracking accurate.
+    pub fn seed_account(&mut self, account_id: u64, state: AccountState) {
+        if state.cash.raw().unsigned_abs() > SAFE_LEDGER_MAG
+            || state.realized_pnl.raw().unsigned_abs() > SAFE_LEDGER_MAG
+            || state.positions.values().any(|p| {
+                p.qty.raw().unsigned_abs() > SAFE_LEDGER_MAG
+                    || p.cost_basis.raw().unsigned_abs() > SAFE_LEDGER_MAG
+                    || p.realized_pnl.raw().unsigned_abs() > SAFE_LEDGER_MAG
+            })
+        {
+            self.high_magnitude = true;
+        }
+        self.accounts.insert(account_id, state);
+    }
+
+    /// Overrides `fill_count` for boundary testing.
+    pub fn set_fill_count(&mut self, count: u64) {
+        self.fill_count = count;
     }
 
     pub fn default_initial_cash(&self) -> FixedDec {
@@ -289,6 +325,8 @@ impl Ledger {
                 .cost_basis
                 .checked_add(signed_notional)
                 .ok_or(EngineError::ArithmeticOverflow)?;
+            let hi = Self::is_high_magnitude(acct.cash, acct.realized_pnl, pos);
+            self.high_magnitude |= hi;
             return Ok(());
         }
 
@@ -379,13 +417,24 @@ impl Ledger {
             pos.qty = open_signed_qty;
             pos.cost_basis = open_signed_notional;
         }
+        let hi = Self::is_high_magnitude(acct.cash, acct.realized_pnl, pos);
+        self.high_magnitude |= hi;
         Ok(())
+    }
+
+    fn is_high_magnitude(cash: FixedDec, realized: FixedDec, pos: &Position) -> bool {
+        cash.raw().unsigned_abs() > SAFE_LEDGER_MAG
+            || realized.raw().unsigned_abs() > SAFE_LEDGER_MAG
+            || pos.qty.raw().unsigned_abs() > SAFE_LEDGER_MAG
+            || pos.cost_basis.raw().unsigned_abs() > SAFE_LEDGER_MAG
+            || pos.realized_pnl.raw().unsigned_abs() > SAFE_LEDGER_MAG
     }
 
     pub fn reset(&mut self) {
         self.accounts.clear();
         self.mark_prices.clear();
         self.fill_count = 0;
+        self.high_magnitude = self.default_initial_cash.raw().unsigned_abs() > SAFE_LEDGER_MAG;
     }
 
     /// Unused constant check helper exposed for clarity.
