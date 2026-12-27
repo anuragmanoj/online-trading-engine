@@ -1,19 +1,32 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::io::{self, BufRead, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process;
 use std::str::FromStr;
+use std::time::Instant;
 
 use online_trading_engine::json::{
     format_cancel_ok, format_error, format_kill_switch_ok, format_reset_ok, format_snapshot_ok,
-    format_submit_ok, parse_command, Command,
+    format_submit_ok, json_escape, parse_command, Command,
 };
-use online_trading_engine::{Engine, EngineConfig, FixedDec, Market, RiskConfig, StpPolicy};
+use online_trading_engine::wire_bin;
+use online_trading_engine::{
+    Engine, EngineConfig, EngineError, EngineSnapshot, FixedDec, Market, RiskConfig, StpPolicy,
+};
 
-fn parse_args() -> Result<(EngineConfig, bool), String> {
+struct CliOptions {
+    cfg: EngineConfig,
+    batch: bool,
+    binary: bool,
+    bench_native: bool,
+}
+
+fn parse_args() -> Result<CliOptions, String> {
     let mut cfg = EngineConfig::default();
     let mut batch = false;
+    let mut binary = false;
+    let mut bench_native = false;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -50,12 +63,15 @@ fn parse_args() -> Result<(EngineConfig, bool), String> {
             "--no-calendar" => cfg.enforce_calendar = false,
             "--allow-non-monotonic-ts" => cfg.enforce_monotonic_ts = false,
             "--batch" => batch = true,
+            "--binary" => binary = true,
+            "--bench-native" => bench_native = true,
             "--help" | "-h" => {
                 eprintln!(
                     "online-trading-engine (paper/simulation only)\n\
                      Flags: --market NYSE|NASDAQ|NSE|BSE --stp none|cancel_newest|cancel_oldest \
                      --initial-cash DEC --max-order-notional DEC --max-symbol-position DEC \
-                     --daily-loss-limit DEC --no-calendar --allow-non-monotonic-ts --batch"
+                     --daily-loss-limit DEC --no-calendar --allow-non-monotonic-ts --batch \
+                     --binary --bench-native"
                 );
                 process::exit(0);
             }
@@ -68,25 +84,70 @@ fn parse_args() -> Result<(EngineConfig, bool), String> {
         cfg.risk.daily_loss_limit,
     )
     .map_err(|e| e.to_string())?;
-    Ok((cfg, batch))
+    Ok(CliOptions {
+        cfg,
+        batch,
+        binary,
+        bench_native,
+    })
 }
 
-fn main() {
-    let (cfg, batch) = match parse_args() {
-        Ok(v) => v,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            process::exit(2);
+fn dispatch_command(engine: &mut Engine, cmd: Command) -> (String, bool) {
+    match cmd {
+        Command::Submit(order) => {
+            let resp = match engine.submit(&order) {
+                Ok(outcome) => format_submit_ok(&outcome, engine.seq()),
+                Err(err) => format_error(&err),
+            };
+            (resp, false)
         }
-    };
+        Command::Cancel { id, ts_ns } => {
+            let resp = match engine.cancel(id, ts_ns) {
+                Ok(qty) => format_cancel_ok(id, qty),
+                Err(err) => format_error(&err),
+            };
+            (resp, false)
+        }
+        Command::Snapshot => (format_snapshot_ok(&engine.snapshot()), true),
+        Command::Reset => {
+            engine.reset();
+            (
+                format_reset_ok(engine.risk().is_kill_switch_active()),
+                false,
+            )
+        }
+        Command::KillSwitch { enabled } => {
+            engine.set_kill_switch(enabled);
+            (format_kill_switch_ok(enabled), false)
+        }
+    }
+}
 
-    let mut engine = Engine::new(cfg);
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
+fn write_line(writer: &mut impl Write, line: &str, flush: bool) {
+    if let Err(e) = writeln!(writer, "{line}") {
+        eprintln!("stdout write error: {e}");
+        process::exit(1);
+    }
+    if flush {
+        if let Err(e) = writer.flush() {
+            eprintln!("stdout flush error: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn fail_closed(writer: &mut impl Write, err: &EngineError) -> ! {
+    write_line(writer, &format_error(err), true);
+    process::exit(1);
+}
+
+fn run_ndjson_stream(
+    engine: &mut Engine,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    batch: bool,
+) {
     let mut line = String::new();
-
     loop {
         line.clear();
         let bytes = match reader.read_line(&mut line) {
@@ -103,42 +164,187 @@ fn main() {
         if trimmed.is_empty() {
             continue;
         }
-
-        let mut should_flush = !batch;
-        let response = match parse_command(trimmed) {
-            Ok(Command::Submit(order)) => match engine.submit(&order) {
-                Ok(outcome) => format_submit_ok(&outcome, engine.seq()),
-                Err(err) => format_error(&err),
-            },
-            Ok(Command::Cancel { id, ts_ns }) => match engine.cancel(id, ts_ns) {
-                Ok(qty) => format_cancel_ok(id, qty),
-                Err(err) => format_error(&err),
-            },
-            Ok(Command::Snapshot) => {
-                should_flush = true;
-                format_snapshot_ok(&engine.snapshot())
-            }
-            Ok(Command::Reset) => {
-                engine.reset();
-                format_reset_ok(engine.risk().is_kill_switch_active())
-            }
-            Ok(Command::KillSwitch { enabled }) => {
-                engine.set_kill_switch(enabled);
-                format_kill_switch_ok(enabled)
-            }
-            Err(err) => format_error(&err),
+        let (response, is_snapshot) = match parse_command(trimmed) {
+            Ok(cmd) => dispatch_command(engine, cmd),
+            Err(err) => (format_error(&err), false),
         };
+        write_line(writer, &response, !batch || is_snapshot);
+    }
+    let _ = writer.flush();
+}
 
-        if let Err(e) = writeln!(writer, "{response}") {
-            eprintln!("stdout write error: {e}");
-            process::exit(1);
-        }
-        if should_flush {
-            if let Err(e) = writer.flush() {
-                eprintln!("stdout flush error: {e}");
-                process::exit(1);
+fn run_binary_stream(
+    engine: &mut Engine,
+    reader: &mut impl io::Read,
+    writer: &mut impl Write,
+    batch: bool,
+) {
+    if let Err(err) = wire_bin::read_header(reader) {
+        fail_closed(writer, &err);
+    }
+    loop {
+        let raw = match wire_bin::read_raw_frame(reader) {
+            Ok(Some(buf)) => buf,
+            Ok(None) => break,
+            Err(err) => fail_closed(writer, &err),
+        };
+        match wire_bin::decode_frame(&raw) {
+            Ok(cmd) => {
+                let (response, is_snapshot) = dispatch_command(engine, cmd);
+                write_line(writer, &response, !batch || is_snapshot);
             }
+            Err(err @ EngineError::ProtocolError(_)) => fail_closed(writer, &err),
+            Err(err) => write_line(writer, &format_error(&err), !batch),
         }
     }
     let _ = writer.flush();
+}
+
+struct BenchStats {
+    wire: &'static str,
+    events: u64,
+    ok_count: u64,
+    order_not_found_count: u64,
+    error_count: u64,
+    decode_ns: u128,
+    engine_elapsed_ns: u128,
+}
+
+fn format_bench_native_ok(stats: &BenchStats, snap: &EngineSnapshot) -> String {
+    let mut out = format!(
+        "{{\"ok\":true,\"cmd\":\"bench_native\",\"wire\":\"{}\",\"events\":{},\"ok_count\":{},\"order_not_found_count\":{},\"error_count\":{},\"decode_ns\":{},\"engine_elapsed_ns\":{},\"seq\":{},\"fill_count\":{},\"kill_switch\":{},\"state_hash\":\"{}\",\"canonical\":",
+        stats.wire,
+        stats.events,
+        stats.ok_count,
+        stats.order_not_found_count,
+        stats.error_count,
+        stats.decode_ns,
+        stats.engine_elapsed_ns,
+        snap.seq,
+        snap.fill_count,
+        snap.kill_switch,
+        snap.state_hash
+    );
+    json_escape(&snap.canonical_state, &mut out);
+    out.push('}');
+    out
+}
+
+fn run_bench_native(
+    engine: &mut Engine,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    binary: bool,
+) {
+    let decode_start = Instant::now();
+    let mut commands = Vec::new();
+    if binary {
+        if let Err(err) = wire_bin::read_header(reader) {
+            fail_closed(writer, &err);
+        }
+        loop {
+            match wire_bin::read_frame(reader) {
+                Ok(Some(cmd)) => commands.push(cmd),
+                Ok(None) => break,
+                Err(err) => fail_closed(writer, &err),
+            }
+        }
+    } else {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes = match reader.read_line(&mut line) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("stdin read error: {e}");
+                    process::exit(1);
+                }
+            };
+            if bytes == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match parse_command(trimmed) {
+                Ok(cmd) => commands.push(cmd),
+                Err(err) => fail_closed(writer, &err),
+            }
+        }
+    }
+    let decode_ns = decode_start.elapsed().as_nanos();
+
+    let mut stats = BenchStats {
+        wire: if binary { "binary" } else { "ndjson" },
+        events: 0,
+        ok_count: 0,
+        order_not_found_count: 0,
+        error_count: 0,
+        decode_ns,
+        engine_elapsed_ns: 0,
+    };
+
+    let run_start = Instant::now();
+    for cmd in &commands {
+        match cmd {
+            Command::Submit(order) => {
+                stats.events += 1;
+                match engine.submit(order) {
+                    Ok(_) => stats.ok_count += 1,
+                    Err(err @ EngineError::LiveExecutionForbiddenError) => {
+                        fail_closed(writer, &err);
+                    }
+                    Err(_) => stats.error_count += 1,
+                }
+            }
+            Command::Cancel { id, ts_ns } => {
+                stats.events += 1;
+                match engine.cancel(*id, *ts_ns) {
+                    Ok(_) => stats.ok_count += 1,
+                    Err(EngineError::OrderNotFound(_)) => stats.order_not_found_count += 1,
+                    Err(_) => stats.error_count += 1,
+                }
+            }
+            Command::Reset => {
+                stats.events += 1;
+                engine.reset();
+                stats.ok_count += 1;
+            }
+            Command::KillSwitch { enabled } => {
+                stats.events += 1;
+                engine.set_kill_switch(*enabled);
+                stats.ok_count += 1;
+            }
+            Command::Snapshot => {}
+        }
+    }
+    stats.engine_elapsed_ns = run_start.elapsed().as_nanos();
+
+    let snap = engine.snapshot();
+    write_line(writer, &format_bench_native_ok(&stats, &snap), true);
+}
+
+fn main() {
+    let opts = match parse_args() {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            process::exit(2);
+        }
+    };
+
+    let mut engine = Engine::new(opts.cfg);
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::with_capacity(256 * 1024, stdin.lock());
+    let mut writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
+
+    if opts.bench_native {
+        run_bench_native(&mut engine, &mut reader, &mut writer, opts.binary);
+    } else if opts.binary {
+        run_binary_stream(&mut engine, &mut reader, &mut writer, opts.batch);
+    } else {
+        run_ndjson_stream(&mut engine, &mut reader, &mut writer, opts.batch);
+    }
 }

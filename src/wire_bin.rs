@@ -127,10 +127,15 @@ fn decode_submit(frame: &[u8; FRAME_SIZE]) -> Result<Command, EngineError> {
         other => return Err(proto(format!("invalid binary order kind code: {other}"))),
     };
     let sym_len = usize::from(frame[5]);
-    if sym_len == 0 || sym_len > 16 {
-        return Err(EngineError::InvalidOrder(format!(
-            "invalid binary symbol length: {sym_len}"
+    if sym_len > 16 {
+        return Err(proto(format!(
+            "binary symbol length exceeds 16-byte slot: {sym_len}"
         )));
+    }
+    if sym_len == 0 {
+        return Err(EngineError::InvalidOrder(
+            "invalid binary symbol length: 0".to_string(),
+        ));
     }
     ensure_zero(&frame[64 + sym_len..FRAME_SIZE], "submit symbol padding")?;
     let sym_str = std::str::from_utf8(&frame[64..64 + sym_len])
