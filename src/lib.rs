@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+pub mod calendar;
 pub mod decimal;
 pub mod error;
 
+pub use calendar::Market;
 pub use decimal::{FixedDec, DECIMALS, SCALE};
 pub use error::{EngineError, RiskViolation};
 
