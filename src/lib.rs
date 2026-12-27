@@ -3,10 +3,12 @@
 pub mod calendar;
 pub mod decimal;
 pub mod error;
+pub mod risk;
 
 pub use calendar::Market;
 pub use decimal::{FixedDec, DECIMALS, SCALE};
 pub use error::{EngineError, RiskViolation};
+pub use risk::{RiskConfig, RiskManager};
 
 use std::fmt;
 
