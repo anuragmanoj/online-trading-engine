@@ -19,7 +19,12 @@ pub struct SymbolId(pub String);
 impl SymbolId {
     pub fn new(raw: impl Into<String>) -> Result<Self, EngineError> {
         let s = raw.into();
-        if s.is_empty() || s.len() > 16 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+        if s.is_empty()
+            || s.len() > 16
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
             return Err(EngineError::InvalidOrder(format!("invalid symbol: {s}")));
         }
         Ok(Self(s))
@@ -92,7 +97,9 @@ impl OrderKind {
             "market" | "Market" | "MARKET" => Ok(Self::Market),
             "ioc" | "IOC" => Ok(Self::Ioc),
             "fok" | "FOK" => Ok(Self::Fok),
-            other => Err(EngineError::InvalidOrder(format!("invalid order kind: {other}"))),
+            other => Err(EngineError::InvalidOrder(format!(
+                "invalid order kind: {other}"
+            ))),
         }
     }
 }
@@ -120,7 +127,9 @@ impl StpPolicy {
             "none" => Ok(Self::None),
             "cancel_newest" => Ok(Self::CancelNewest),
             "cancel_oldest" => Ok(Self::CancelOldest),
-            other => Err(EngineError::InvalidOrder(format!("invalid stp policy: {other}"))),
+            other => Err(EngineError::InvalidOrder(format!(
+                "invalid stp policy: {other}"
+            ))),
         }
     }
 }
@@ -146,10 +155,14 @@ impl Order {
             return Err(EngineError::LiveExecutionForbiddenError);
         }
         if self.id == 0 {
-            return Err(EngineError::InvalidOrder("order id must be > 0".to_string()));
+            return Err(EngineError::InvalidOrder(
+                "order id must be > 0".to_string(),
+            ));
         }
         if !self.qty.is_positive() {
-            return Err(EngineError::InvalidOrder("order qty must be > 0".to_string()));
+            return Err(EngineError::InvalidOrder(
+                "order qty must be > 0".to_string(),
+            ));
         }
         if self.kind != OrderKind::Market && !self.price.is_positive() {
             return Err(EngineError::InvalidOrder(

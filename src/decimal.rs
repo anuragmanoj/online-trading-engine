@@ -92,7 +92,11 @@ impl FixedDec {
         }
         // Raw product is scaled by 10^16; dividing by raw den (10^8) yields scale 10^8.
         let sign_neg = (self.0 < 0) ^ (qty.0 < 0) ^ (den.0 < 0);
-        let mag = mul_div_u128(self.0.unsigned_abs(), qty.0.unsigned_abs(), den.0.unsigned_abs())?;
+        let mag = mul_div_u128(
+            self.0.unsigned_abs(),
+            qty.0.unsigned_abs(),
+            den.0.unsigned_abs(),
+        )?;
         signed_from_u128(mag, sign_neg).map(Self)
     }
 }
@@ -238,7 +242,9 @@ impl FromStr for FixedDec {
 
         if let Some(fs) = frac_s {
             if fs.len() > DECIMALS {
-                return Err(EngineError::InvalidDecimal(format!("too many decimals: {s}")));
+                return Err(EngineError::InvalidDecimal(format!(
+                    "too many decimals: {s}"
+                )));
             }
             let mut frac: u128 = 0;
             for b in fs.bytes() {

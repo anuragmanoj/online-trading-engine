@@ -25,7 +25,9 @@ impl Market {
             "NASDAQ" => Ok(Self::Nasdaq),
             "NSE" => Ok(Self::Nse),
             "BSE" => Ok(Self::Bse),
-            other => Err(EngineError::InvalidOrder(format!("unsupported market: {other}"))),
+            other => Err(EngineError::InvalidOrder(format!(
+                "unsupported market: {other}"
+            ))),
         }
     }
 
