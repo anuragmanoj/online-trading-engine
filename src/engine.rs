@@ -83,6 +83,10 @@ impl Engine {
         &self.ledger
     }
 
+    pub fn ledger_mut(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
+
     pub fn book(&self, symbol: &SymbolId) -> Option<&OrderBook> {
         self.books.get(symbol)
     }
@@ -133,6 +137,19 @@ impl Engine {
         self.risk
             .check_order(notional, projected_abs_pos, total_pnl)?;
 
+        let book_existed = self.books.contains_key(&order.symbol);
+        let active_upper = self
+            .books
+            .get(&order.symbol)
+            .map_or(0, |b| b.active_orders());
+        let book_backup = if self
+            .ledger
+            .needs_book_backup(active_upper, order.qty, order.price)
+        {
+            self.books.get(&order.symbol).cloned()
+        } else {
+            None
+        };
         let book = self
             .books
             .entry(order.symbol.clone())
@@ -140,13 +157,15 @@ impl Engine {
         let mut seq_cursor = self.next_seq;
         let outcome = book.submit_with_stp(order, self.config.stp_policy, &mut seq_cursor)?;
 
-        // Stage ledger updates on a clone only when fills exist so errors stay atomic.
         if !outcome.fills.is_empty() {
-            let mut staged = self.ledger.clone();
-            for fill in &outcome.fills {
-                staged.apply_fill(fill)?;
+            if let Err(err) = self.ledger.apply_fills_atomic(&outcome.fills) {
+                if let Some(prev_book) = book_backup {
+                    self.books.insert(order.symbol.clone(), prev_book);
+                } else if !book_existed {
+                    self.books.remove(&order.symbol);
+                }
+                return Err(err);
             }
-            self.ledger = staged;
         }
         self.next_seq = seq_cursor;
         if self.config.enforce_monotonic_ts {

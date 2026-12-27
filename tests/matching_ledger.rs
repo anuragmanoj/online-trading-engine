@@ -429,3 +429,113 @@ fn sha256_matches_nist_vectors() {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }
+
+#[test]
+fn ledger_and_engine_roll_back_atomically_on_settlement_overflow() {
+    use online_trading_engine::{AccountState, Fill};
+
+    let sym = SymbolId::new("TEST").unwrap();
+    let mut ledger = Ledger::new(dec("1000"));
+    ledger.seed_account(2, AccountState::new(FixedDec::from_raw(i128::MAX - 10)));
+    let acct_before = ledger.accounts().clone();
+    let marks_before = ledger.mark_prices().clone();
+
+    // Second-leg (seller cash + notional) overflow rolls back buyer leg too.
+    let fill_sell_ovf = Fill {
+        seq: 1,
+        symbol: sym.clone(),
+        maker_order_id: 1,
+        taker_order_id: 2,
+        maker_account_id: 2,
+        taker_account_id: 1,
+        taker_side: Side::Bid,
+        price: dec("10"),
+        qty: dec("5"),
+        ts_ns: 1,
+    };
+    assert_eq!(
+        ledger.apply_fills_atomic(&[fill_sell_ovf]).unwrap_err(),
+        EngineError::ArithmeticOverflow
+    );
+    assert_eq!(ledger.accounts(), &acct_before);
+    assert_eq!(ledger.mark_prices(), &marks_before);
+    assert_eq!(ledger.fill_count(), 0);
+
+    // Later-fill failure in a multi-fill batch restores fill 1 completely.
+    let f1 = Fill {
+        seq: 1,
+        symbol: sym.clone(),
+        maker_order_id: 10,
+        taker_order_id: 11,
+        maker_account_id: 3,
+        taker_account_id: 1,
+        taker_side: Side::Bid,
+        price: dec("10"),
+        qty: dec("2"),
+        ts_ns: 2,
+    };
+    let f2 = Fill {
+        seq: 2,
+        symbol: sym.clone(),
+        maker_order_id: 12,
+        taker_order_id: 11,
+        maker_account_id: 2,
+        taker_account_id: 1,
+        taker_side: Side::Bid,
+        price: dec("10"),
+        qty: dec("2"),
+        ts_ns: 2,
+    };
+    assert_eq!(
+        ledger.apply_fills_atomic(&[f1.clone(), f2]).unwrap_err(),
+        EngineError::ArithmeticOverflow
+    );
+    assert_eq!(ledger.accounts(), &acct_before);
+    assert_eq!(ledger.mark_prices(), &marks_before);
+    assert_eq!(ledger.fill_count(), 0);
+
+    // fill_count == u64::MAX rolls back both legs and marks cleanly.
+    ledger.set_fill_count(u64::MAX);
+    assert_eq!(
+        ledger.apply_fills_atomic(&[f1]).unwrap_err(),
+        EngineError::ArithmeticOverflow
+    );
+    assert_eq!(ledger.accounts(), &acct_before);
+    assert_eq!(ledger.mark_prices(), &marks_before);
+    assert_eq!(ledger.fill_count(), u64::MAX);
+
+    // Engine::submit rolls back book resting order and sequence when settlement fails.
+    let mut engine = Engine::new(EngineConfig {
+        enforce_calendar: false,
+        ..EngineConfig::default()
+    });
+    engine
+        .ledger_mut()
+        .seed_account(2, AccountState::new(FixedDec::from_raw(i128::MAX - 1)));
+    engine
+        .submit(&order(
+            (1, 2),
+            "TEST",
+            Side::Ask,
+            OrderKind::Limit,
+            "10",
+            "5",
+            1,
+        ))
+        .unwrap();
+    let snap_before = engine.snapshot();
+    let err = engine
+        .submit(&order(
+            (2, 1),
+            "TEST",
+            Side::Bid,
+            OrderKind::Limit,
+            "10",
+            "5",
+            2,
+        ))
+        .unwrap_err();
+    assert_eq!(err, EngineError::ArithmeticOverflow);
+    assert_eq!(engine.snapshot(), snap_before);
+    assert_eq!(engine.seq(), 0);
+}
