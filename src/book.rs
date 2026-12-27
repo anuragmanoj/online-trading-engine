@@ -64,6 +64,7 @@ pub struct OrderBook {
     bids: BTreeMap<Reverse<FixedDec>, PriceLevel>,
     asks: BTreeMap<FixedDec, PriceLevel>,
     arena: Vec<OrderSlot>,
+    free_list: Vec<usize>,
     id_to_slot: HashMap<u64, usize>,
     next_generation: u64,
     last_trade_price: Option<FixedDec>,
@@ -76,6 +77,7 @@ impl OrderBook {
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
             arena: Vec::new(),
+            free_list: Vec::new(),
             id_to_slot: HashMap::new(),
             next_generation: 1,
             last_trade_price: None,
@@ -96,6 +98,51 @@ impl OrderBook {
 
     pub fn arena_len(&self) -> usize {
         self.arena.len()
+    }
+
+    pub fn free_list_len(&self) -> usize {
+        self.free_list.len()
+    }
+
+    pub fn is_order_active(&self, order_id: u64) -> bool {
+        self.id_to_slot.contains_key(&order_id)
+    }
+
+    pub fn worst_matching_price(
+        &self,
+        side: Side,
+        limit_price: FixedDec,
+        qty: FixedDec,
+    ) -> Option<FixedDec> {
+        let mut rem = qty;
+        let mut worst = None;
+        match side {
+            Side::Bid => {
+                for (price, lvl) in &self.asks {
+                    if !limit_price.is_zero() && *price > limit_price {
+                        break;
+                    }
+                    worst = Some(*price);
+                    rem = FixedDec::from_raw(rem.raw().saturating_sub(lvl.total_qty.raw()));
+                    if !rem.is_positive() {
+                        break;
+                    }
+                }
+            }
+            Side::Ask => {
+                for (Reverse(price), lvl) in &self.bids {
+                    if !limit_price.is_zero() && *price < limit_price {
+                        break;
+                    }
+                    worst = Some(*price);
+                    rem = FixedDec::from_raw(rem.raw().saturating_sub(lvl.total_qty.raw()));
+                    if !rem.is_positive() {
+                        break;
+                    }
+                }
+            }
+        }
+        worst
     }
 
     pub fn best_bid(&self) -> Option<FixedDec> {
@@ -148,8 +195,7 @@ impl OrderBook {
 
         let gen = self.next_generation;
         self.next_generation = next_gen;
-        let slot_idx = self.arena.len();
-        self.arena.push(OrderSlot {
+        let new_slot = OrderSlot {
             order_id: order.id,
             account_id: order.account_id,
             side: order.side,
@@ -158,7 +204,15 @@ impl OrderBook {
             ts_ns: order.ts_ns,
             generation: gen,
             active: true,
-        });
+        };
+        let slot_idx = if let Some(idx) = self.free_list.pop() {
+            self.arena[idx] = new_slot;
+            idx
+        } else {
+            let idx = self.arena.len();
+            self.arena.push(new_slot);
+            idx
+        };
         self.id_to_slot.insert(order.id, slot_idx);
         let entry = QueueEntry {
             order_id: order.id,
@@ -449,6 +503,7 @@ impl OrderBook {
 
             if exhausted {
                 self.id_to_slot.remove(&maker_order_id);
+                self.free_list.push(front.slot_idx);
             }
             if remove_level {
                 match order.side {
@@ -477,6 +532,7 @@ impl OrderBook {
         let price = slot.price;
         slot.active = false;
         slot.qty = FixedDec::ZERO;
+        self.free_list.push(slot_idx);
 
         let remove_level = {
             let arena = &self.arena;
