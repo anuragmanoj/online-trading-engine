@@ -6,7 +6,6 @@ pub mod decimal;
 pub mod engine;
 pub mod error;
 pub mod json;
-pub mod json;
 pub mod ledger;
 pub mod risk;
 
@@ -15,7 +14,6 @@ pub use calendar::Market;
 pub use decimal::{FixedDec, DECIMALS, SCALE};
 pub use engine::{Engine, EngineConfig, EngineSnapshot};
 pub use error::{EngineError, RiskViolation};
-pub use json::{parse_command, Command, JsonValue};
 pub use json::{parse_command, Command, JsonValue};
 pub use ledger::{sha256_hex, AccountState, Ledger, Position};
 pub use risk::{RiskConfig, RiskManager};
