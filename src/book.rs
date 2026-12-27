@@ -220,3 +220,166 @@ impl OrderBook {
         }
     }
 }
+
+impl OrderBook {
+    pub(crate) fn price_crosses(
+        side: Side,
+        kind: OrderKind,
+        limit_price: FixedDec,
+        resting_price: FixedDec,
+    ) -> bool {
+        if kind == OrderKind::Market && limit_price.is_zero() {
+            return true;
+        }
+        match side {
+            Side::Bid => resting_price <= limit_price,
+            Side::Ask => resting_price >= limit_price,
+        }
+    }
+
+    /// Matches a validated Limit or Market order in FIFO price-time priority.
+    pub fn submit_basic(
+        &mut self,
+        order: &Order,
+        next_seq: &mut u64,
+    ) -> Result<Vec<Fill>, EngineError> {
+        order.validate()?;
+        if self.id_to_slot.contains_key(&order.id) {
+            return Err(EngineError::DuplicateOrderId(order.id));
+        }
+        let mut remaining = order.qty;
+        let mut fills = Vec::new();
+        self.match_against_opposite(order, &mut remaining, next_seq, &mut fills)?;
+
+        if remaining.is_positive() && order.kind == OrderKind::Limit {
+            self.rest_order(order, remaining)?;
+        }
+        Ok(fills)
+    }
+
+    fn match_against_opposite(
+        &mut self,
+        order: &Order,
+        remaining: &mut FixedDec,
+        next_seq: &mut u64,
+        fills: &mut Vec<Fill>,
+    ) -> Result<(), EngineError> {
+        while remaining.is_positive() {
+            let best_price = match order.side {
+                Side::Bid => self.asks.keys().next().copied(),
+                Side::Ask => self.bids.keys().next().map(|Reverse(p)| *p),
+            };
+            let Some(resting_price) = best_price else {
+                break;
+            };
+            if !Self::price_crosses(order.side, order.kind, order.price, resting_price) {
+                break;
+            }
+
+            let entry = {
+                let level = match order.side {
+                    Side::Bid => self.asks.get_mut(&resting_price),
+                    Side::Ask => self.bids.get_mut(&Reverse(resting_price)),
+                };
+                let Some(lvl) = level else { break };
+                let mut found = None;
+                while let Some(front) = lvl.queue.front().copied() {
+                    if self.is_entry_live(front) {
+                        found = Some(front);
+                        break;
+                    }
+                    lvl.queue.pop_front();
+                }
+                found
+            };
+
+            let Some(front) = entry else {
+                match order.side {
+                    Side::Bid => {
+                        self.asks.remove(&resting_price);
+                    }
+                    Side::Ask => {
+                        self.bids.remove(&Reverse(resting_price));
+                    }
+                }
+                continue;
+            };
+
+            let (maker_order_id, maker_account_id, maker_qty) = {
+                let slot = &self.arena[front.slot_idx];
+                (slot.order_id, slot.account_id, slot.qty)
+            };
+            let fill_qty = (*remaining).min(maker_qty);
+            *remaining = remaining
+                .checked_sub(fill_qty)
+                .ok_or(EngineError::ArithmeticOverflow)?;
+
+            let seq = *next_seq;
+            *next_seq = next_seq
+                .checked_add(1)
+                .ok_or(EngineError::ArithmeticOverflow)?;
+            self.last_trade_price = Some(resting_price);
+
+            fills.push(Fill {
+                seq,
+                symbol: self.symbol.clone(),
+                maker_order_id,
+                taker_order_id: order.id,
+                maker_account_id,
+                taker_account_id: order.account_id,
+                taker_side: order.side,
+                price: resting_price,
+                qty: fill_qty,
+                ts_ns: order.ts_ns,
+            });
+
+            let exhausted = {
+                let slot = &mut self.arena[front.slot_idx];
+                slot.qty = slot
+                    .qty
+                    .checked_sub(fill_qty)
+                    .ok_or(EngineError::ArithmeticOverflow)?;
+                if slot.qty.is_zero() {
+                    slot.active = false;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            let remove_level = {
+                let lvl = match order.side {
+                    Side::Bid => self.asks.get_mut(&resting_price),
+                    Side::Ask => self.bids.get_mut(&Reverse(resting_price)),
+                };
+                if let Some(lvl) = lvl {
+                    lvl.total_qty = lvl
+                        .total_qty
+                        .checked_sub(fill_qty)
+                        .ok_or(EngineError::ArithmeticOverflow)?;
+                    if exhausted {
+                        lvl.queue.pop_front();
+                    }
+                    lvl.total_qty.is_zero() || lvl.queue.is_empty()
+                } else {
+                    false
+                }
+            };
+
+            if exhausted {
+                self.id_to_slot.remove(&maker_order_id);
+            }
+            if remove_level {
+                match order.side {
+                    Side::Bid => {
+                        self.asks.remove(&resting_price);
+                    }
+                    Side::Ask => {
+                        self.bids.remove(&Reverse(resting_price));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
