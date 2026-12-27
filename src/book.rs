@@ -106,12 +106,16 @@ impl OrderBook {
         self.asks.keys().next().copied()
     }
 
-    pub(crate) fn is_entry_live(&self, entry: QueueEntry) -> bool {
-        if let Some(slot) = self.arena.get(entry.slot_idx) {
+    pub(crate) fn entry_live(arena: &[OrderSlot], entry: QueueEntry) -> bool {
+        if let Some(slot) = arena.get(entry.slot_idx) {
             slot.active && slot.order_id == entry.order_id && slot.generation == entry.generation
         } else {
             false
         }
+    }
+
+    pub(crate) fn is_entry_live(&self, entry: QueueEntry) -> bool {
+        Self::entry_live(&self.arena, entry)
     }
 
     pub(crate) fn rest_order(&mut self, order: &Order, qty: FixedDec) -> Result<(), EngineError> {
@@ -277,6 +281,7 @@ impl OrderBook {
             }
 
             let entry = {
+                let arena = &self.arena;
                 let level = match order.side {
                     Side::Bid => self.asks.get_mut(&resting_price),
                     Side::Ask => self.bids.get_mut(&Reverse(resting_price)),
@@ -284,7 +289,7 @@ impl OrderBook {
                 let Some(lvl) = level else { break };
                 let mut found = None;
                 while let Some(front) = lvl.queue.front().copied() {
-                    if self.is_entry_live(front) {
+                    if Self::entry_live(arena, front) {
                         found = Some(front);
                         break;
                     }
@@ -398,6 +403,7 @@ impl OrderBook {
         slot.qty = FixedDec::ZERO;
 
         let remove_level = {
+            let arena = &self.arena;
             let lvl = match side {
                 Side::Bid => self.bids.get_mut(&Reverse(price)),
                 Side::Ask => self.asks.get_mut(&price),
@@ -408,7 +414,7 @@ impl OrderBook {
                     .checked_sub(canceled_qty)
                     .ok_or(EngineError::ArithmeticOverflow)?;
                 while let Some(front) = lvl.queue.front().copied() {
-                    if self.is_entry_live(front) {
+                    if Self::entry_live(arena, front) {
                         break;
                     }
                     lvl.queue.pop_front();
