@@ -119,14 +119,35 @@ impl OrderBook {
     }
 
     pub(crate) fn rest_order(&mut self, order: &Order, qty: FixedDec) -> Result<(), EngineError> {
+        if order.symbol != self.symbol {
+            return Err(EngineError::InvalidOrder(format!(
+                "order symbol {} does not match book {}",
+                order.symbol, self.symbol
+            )));
+        }
         if self.id_to_slot.contains_key(&order.id) {
             return Err(EngineError::DuplicateOrderId(order.id));
         }
-        let gen = self.next_generation;
-        self.next_generation = self
+        let next_gen = self
             .next_generation
             .checked_add(1)
             .ok_or(EngineError::ArithmeticOverflow)?;
+        let current_total = match order.side {
+            Side::Bid => self
+                .bids
+                .get(&Reverse(order.price))
+                .map_or(FixedDec::ZERO, |l| l.total_qty),
+            Side::Ask => self
+                .asks
+                .get(&order.price)
+                .map_or(FixedDec::ZERO, |l| l.total_qty),
+        };
+        let new_total = current_total
+            .checked_add(qty)
+            .ok_or(EngineError::ArithmeticOverflow)?;
+
+        let gen = self.next_generation;
+        self.next_generation = next_gen;
         let slot_idx = self.arena.len();
         self.arena.push(OrderSlot {
             order_id: order.id,
@@ -148,10 +169,7 @@ impl OrderBook {
             Side::Bid => self.bids.entry(Reverse(order.price)).or_default(),
             Side::Ask => self.asks.entry(order.price).or_default(),
         };
-        level.total_qty = level
-            .total_qty
-            .checked_add(qty)
-            .ok_or(EngineError::ArithmeticOverflow)?;
+        level.total_qty = new_total;
         level.queue.push_back(entry);
         Ok(())
     }
@@ -241,6 +259,57 @@ impl OrderBook {
         }
     }
 
+    fn preflight_seq(&self, order: &Order, next_seq: u64) -> Result<(), EngineError> {
+        let active_upper = self.id_to_slot.len() as u64;
+        if u64::MAX - next_seq >= active_upper {
+            return Ok(());
+        }
+        let mut remaining = order.qty;
+        let mut fills_needed: u64 = 0;
+        let mut count_level = |price: FixedDec, lvl: &PriceLevel| -> Result<bool, EngineError> {
+            if !Self::price_crosses(order.side, order.kind, order.price, price) {
+                return Ok(false);
+            }
+            for entry in lvl.queue.iter().copied() {
+                if !self.is_entry_live(entry) {
+                    continue;
+                }
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                let maker_qty = self.arena[entry.slot_idx].qty;
+                let fq = remaining.min(maker_qty);
+                remaining = remaining
+                    .checked_sub(fq)
+                    .ok_or(EngineError::ArithmeticOverflow)?;
+                fills_needed = fills_needed
+                    .checked_add(1)
+                    .ok_or(EngineError::ArithmeticOverflow)?;
+            }
+            Ok(remaining.is_positive())
+        };
+        match order.side {
+            Side::Bid => {
+                for (price, lvl) in &self.asks {
+                    if !count_level(*price, lvl)? {
+                        break;
+                    }
+                }
+            }
+            Side::Ask => {
+                for (Reverse(price), lvl) in &self.bids {
+                    if !count_level(*price, lvl)? {
+                        break;
+                    }
+                }
+            }
+        }
+        next_seq
+            .checked_add(fills_needed)
+            .ok_or(EngineError::ArithmeticOverflow)?;
+        Ok(())
+    }
+
     /// Matches a validated Limit or Market order in FIFO price-time priority.
     pub fn submit_basic(
         &mut self,
@@ -248,9 +317,16 @@ impl OrderBook {
         next_seq: &mut u64,
     ) -> Result<Vec<Fill>, EngineError> {
         order.validate()?;
+        if order.symbol != self.symbol {
+            return Err(EngineError::InvalidOrder(format!(
+                "order symbol {} does not match book {}",
+                order.symbol, self.symbol
+            )));
+        }
         if self.id_to_slot.contains_key(&order.id) {
             return Err(EngineError::DuplicateOrderId(order.id));
         }
+        self.preflight_seq(order, *next_seq)?;
         let mut remaining = order.qty;
         let mut fills = Vec::new();
         self.match_against_opposite(order, &mut remaining, next_seq, &mut fills)?;
@@ -475,6 +551,12 @@ impl OrderBook {
     /// Submits a validated Limit, Market, IOC, or FOK order.
     pub fn submit(&mut self, order: &Order, next_seq: &mut u64) -> Result<Vec<Fill>, EngineError> {
         order.validate()?;
+        if order.symbol != self.symbol {
+            return Err(EngineError::InvalidOrder(format!(
+                "order symbol {} does not match book {}",
+                order.symbol, self.symbol
+            )));
+        }
         if self.id_to_slot.contains_key(&order.id) {
             return Err(EngineError::DuplicateOrderId(order.id));
         }
