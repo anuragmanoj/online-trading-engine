@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::process;
 use std::str::FromStr;
 use std::time::Instant;
@@ -123,16 +123,25 @@ fn dispatch_command(engine: &mut Engine, cmd: Command) -> (String, bool) {
     }
 }
 
+fn write_line_io(writer: &mut impl Write, line: &str, flush: bool) -> io::Result<()> {
+    writeln!(writer, "{line}")?;
+    if flush {
+        writer.flush()?;
+    }
+    Ok(())
+}
+
 fn write_line(writer: &mut impl Write, line: &str, flush: bool) {
-    if let Err(e) = writeln!(writer, "{line}") {
-        eprintln!("stdout write error: {e}");
+    if let Err(e) = write_line_io(writer, line, flush) {
+        eprintln!("stdout write/flush error: {e}");
         process::exit(1);
     }
-    if flush {
-        if let Err(e) = writer.flush() {
-            eprintln!("stdout flush error: {e}");
-            process::exit(1);
-        }
+}
+
+fn finish_flush(writer: &mut impl Write) {
+    if let Err(e) = writer.flush() {
+        eprintln!("stdout flush error: {e}");
+        process::exit(1);
     }
 }
 
@@ -170,7 +179,7 @@ fn run_ndjson_stream(
         };
         write_line(writer, &response, !batch || is_snapshot);
     }
-    let _ = writer.flush();
+    finish_flush(writer);
 }
 
 fn run_binary_stream(
@@ -197,7 +206,7 @@ fn run_binary_stream(
             Err(err) => write_line(writer, &format_error(&err), !batch),
         }
     }
-    let _ = writer.flush();
+    finish_flush(writer);
 }
 
 struct BenchStats {
@@ -232,32 +241,42 @@ fn format_bench_native_ok(stats: &BenchStats, snap: &EngineSnapshot) -> String {
 
 fn run_bench_native(
     engine: &mut Engine,
-    reader: &mut impl BufRead,
+    reader: &mut impl Read,
     writer: &mut impl Write,
     binary: bool,
 ) {
+    let mut raw_input = Vec::new();
+    if let Err(e) = reader.read_to_end(&mut raw_input) {
+        eprintln!("stdin read error: {e}");
+        process::exit(1);
+    }
+
     let decode_start = Instant::now();
     let mut commands = Vec::new();
     if binary {
-        if let Err(err) = wire_bin::read_header(reader) {
+        let mut cursor = Cursor::new(raw_input.as_slice());
+        if let Err(err) = wire_bin::read_header(&mut cursor) {
             fail_closed(writer, &err);
         }
         loop {
-            match wire_bin::read_frame(reader) {
+            match wire_bin::read_frame(&mut cursor) {
                 Ok(Some(cmd)) => commands.push(cmd),
                 Ok(None) => break,
                 Err(err) => fail_closed(writer, &err),
             }
         }
     } else {
+        let mut cursor = Cursor::new(raw_input.as_slice());
         let mut line = String::new();
         loop {
             line.clear();
-            let bytes = match reader.read_line(&mut line) {
+            let bytes = match cursor.read_line(&mut line) {
                 Ok(n) => n,
                 Err(e) => {
-                    eprintln!("stdin read error: {e}");
-                    process::exit(1);
+                    fail_closed(
+                        writer,
+                        &EngineError::ProtocolError(format!("invalid utf-8 ndjson input: {e}")),
+                    );
                 }
             };
             if bytes == 0 {
@@ -346,5 +365,36 @@ fn main() {
         run_binary_stream(&mut engine, &mut reader, &mut writer, opts.batch);
     } else {
         run_ndjson_stream(&mut engine, &mut reader, &mut writer, opts.batch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailFlushWriter {
+        buf: Vec<u8>,
+    }
+
+    impl Write for FailFlushWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated flush failure",
+            ))
+        }
+    }
+
+    #[test]
+    fn write_line_io_surfaces_flush_errors() {
+        let mut w = FailFlushWriter { buf: Vec::new() };
+        assert!(write_line_io(&mut w, "{\"ok\":true}", false).is_ok());
+        let err = write_line_io(&mut w, "{\"ok\":true}", true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

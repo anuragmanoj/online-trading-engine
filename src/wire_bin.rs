@@ -50,6 +50,12 @@ pub fn encode_frame(cmd: &Command) -> Result<[u8; FRAME_SIZE], EngineError> {
             order.validate()?;
             let _ = SymbolId::new(order.symbol.as_str())?;
             let sym = order.symbol.as_str().as_bytes();
+            if sym.is_empty() || sym.len() > 16 {
+                return Err(EngineError::InvalidOrder(format!(
+                    "invalid binary symbol length: {}",
+                    sym.len()
+                )));
+            }
             buf[0] = TAG_SUBMIT;
             buf[1] = 1;
             buf[2] = u8::from(order.side == Side::Ask);

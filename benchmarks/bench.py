@@ -402,8 +402,8 @@ def to_ndjson(events: list[dict[str, Any]]) -> str:
 
 
 def _split_i128(val: int) -> tuple[int, int]:
-    if val < -(1 << 127) or val >= (1 << 127):
-        raise ValueError(f"i128 out of range: {val}")
+    if val <= -(1 << 127) or val >= (1 << 127):
+        raise ValueError(f"i128 out of checked symmetric range: {val}")
     return (val & 0xFFFFFFFFFFFFFFFF, val >> 64)
 
 
@@ -443,7 +443,7 @@ def to_binary_stream(events: list[dict[str, Any]], include_snapshot: bool = True
                 buf,
                 offset,
                 TAG_SUBMIT,
-                1 if ev["paper"] else 0,
+                1 if ev.get("paper") is True else 0,
                 SIDE_CODES[ev["side"]],
                 KIND_CODES[ev["kind"]],
                 0,
@@ -631,6 +631,48 @@ def run_rust_interactive_rtt(events: list[dict[str, Any]], binary: Path) -> dict
     }
 
 
+def verify_binary_encoder_guards(binary: Path) -> None:
+    """Verify Python binary codec enforces checked i128 bounds and strict paper bools."""
+    for bad in (-(1 << 127), 1 << 127):
+        try:
+            _split_i128(bad)
+            raise AssertionError(f"_split_i128 accepted out-of-range value: {bad}")
+        except ValueError:
+            pass
+    _split_i128(-(1 << 127) + 1)
+    _split_i128((1 << 127) - 1)
+
+    for bad_paper in (False, "false", "true", 2, None):
+        sample = [
+            {
+                "cmd": "submit",
+                "id": 1,
+                "account_id": 1,
+                "symbol": "AAPL",
+                "side": "bid",
+                "kind": "limit",
+                "price": "100",
+                "qty": "1",
+                "ts_ns": NYSE_OPEN_TS_NS,
+                "paper": bad_paper,
+                "_price_raw": 100 * SCALE,
+                "_qty_raw": SCALE,
+            }
+        ]
+        payload = to_binary_stream(sample, include_snapshot=False)
+        assert payload[HEADER_STRUCT.size + 1] == 0, f"non-True paper coerced to 1: {bad_paper!r}"
+        proc = subprocess.run(
+            [str(binary), "--market", "NYSE", "--binary", "--bench-native"],
+            input=payload,
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+        )
+        assert proc.returncode != 0 and b"LiveExecutionForbiddenError" in proc.stdout, (
+            f"expected LiveExecutionForbiddenError for paper={bad_paper!r}, got rc={proc.returncode}"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark Python L3 baseline vs Rust NDJSON CLI.")
     parser.add_argument("--orders", type=int, default=50000)
@@ -695,6 +737,9 @@ def main() -> None:
     }
 
     print(json.dumps(report, indent=2))
+
+    if args.verify:
+        verify_binary_encoder_guards(args.binary)
 
     if args.verify and not exact_match:
         for label, cand_canon, cand_hash in [

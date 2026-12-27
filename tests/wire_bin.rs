@@ -15,10 +15,19 @@ struct ChunkedReader<'a> {
     data: &'a [u8],
     pos: usize,
     chunk: usize,
+    interrupt_next: bool,
 }
 
 impl<'a> Read for ChunkedReader<'a> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.interrupt_next {
+            self.interrupt_next = false;
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "simulated eintr",
+            ));
+        }
+        self.interrupt_next = true;
         let rem = self.data.len() - self.pos;
         if rem == 0 {
             return Ok(0);
@@ -97,6 +106,7 @@ fn binary_codec_roundtrips_all_commands_with_chunked_reads() {
         data: &wire,
         pos: 0,
         chunk: 7,
+        interrupt_next: true,
     };
     read_header(&mut reader).unwrap();
     let mut decoded = Vec::new();

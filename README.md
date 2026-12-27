@@ -50,7 +50,7 @@ CLI flags: `--market NYSE|NASDAQ|NSE|BSE`, `--stp none|cancel_newest|cancel_olde
 See [`benchmarks/results/latest.md`](benchmarks/results/latest.md) and [`benchmarks/results/latest.json`](benchmarks/results/latest.json) for full machine-readable output.
 
 - **Exact parity verified:** `canonical_match=true`, `sha256_match=true` (`83dad3a8f8af60ef11b5c7ea9070e63ddf8fa2eabf8edad4e96e8b843060586d`, 25,411 fills) across Python, Rust NDJSON, Rust `--binary --batch`, and Rust `--binary --bench-native`.
-- **Measured throughput (seed 42, 50,000 events):** Pure Python in-memory `550,956.1` orders/sec (`1.82 µs/event`), Rust NDJSON `--batch` `563,414.4` orders/sec (`1.02x`), Rust `--binary --batch` `1,278,702.9` orders/sec (`2.32x`), Rust `--binary --bench-native` subprocess `1,309,250.4` orders/sec (`2.38x`), Rust in-engine L3 matching `2,776,209.8` orders/sec (`0.360 µs/event`, `5.04x`).
+- **Measured throughput (seed 42, 50,000 events):** Pure Python in-memory `565,178.0` orders/sec (`1.77 µs/event`), Rust NDJSON `--batch` `328,493.6` orders/sec (`0.58x`), Rust `--binary --batch` `1,008,423.7` orders/sec (`1.78x`), Rust `--binary --bench-native` subprocess `1,134,928.9` orders/sec (`2.01x`, wire decode `2.19 ms`), Rust in-engine L3 matching `2,861,946.8` orders/sec (`0.349 µs/event`, `5.06x`).
 - **Methodology:** Pure-Python runs in-memory on pre-parsed dicts (no wire codec, pipe IPC, calendar, or risk guards). All Rust modes enforce NYSE DST calendar checks, pre-trade risk guards, STP `cancel_newest`, and atomic ledger accounting; `--binary --bench-native` reports exact integer `decode_ns` and `engine_elapsed_ns` separately from subprocess wall time.
 
 ## Verification
