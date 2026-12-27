@@ -383,3 +383,101 @@ impl OrderBook {
         Ok(())
     }
 }
+
+impl OrderBook {
+    /// Cancels an active resting order in O(1) arena lookup plus O(log P) empty-level cleanup.
+    pub fn cancel(&mut self, order_id: u64) -> Result<FixedDec, EngineError> {
+        let Some(slot_idx) = self.id_to_slot.remove(&order_id) else {
+            return Err(EngineError::OrderNotFound(order_id));
+        };
+        let slot = &mut self.arena[slot_idx];
+        let canceled_qty = slot.qty;
+        let side = slot.side;
+        let price = slot.price;
+        slot.active = false;
+        slot.qty = FixedDec::ZERO;
+
+        let remove_level = {
+            let lvl = match side {
+                Side::Bid => self.bids.get_mut(&Reverse(price)),
+                Side::Ask => self.asks.get_mut(&price),
+            };
+            if let Some(lvl) = lvl {
+                lvl.total_qty = lvl
+                    .total_qty
+                    .checked_sub(canceled_qty)
+                    .ok_or(EngineError::ArithmeticOverflow)?;
+                while let Some(front) = lvl.queue.front().copied() {
+                    if self.is_entry_live(front) {
+                        break;
+                    }
+                    lvl.queue.pop_front();
+                }
+                lvl.total_qty.is_zero() || lvl.queue.is_empty()
+            } else {
+                false
+            }
+        };
+
+        if remove_level {
+            match side {
+                Side::Bid => {
+                    self.bids.remove(&Reverse(price));
+                }
+                Side::Ask => {
+                    self.asks.remove(&price);
+                }
+            }
+        }
+        Ok(canceled_qty)
+    }
+
+    /// Pre-scans opposite liquidity for an FOK order without mutating book state.
+    pub fn available_qty_for(&self, order: &Order) -> Result<FixedDec, EngineError> {
+        let mut total = FixedDec::ZERO;
+        match order.side {
+            Side::Bid => {
+                for (price, lvl) in &self.asks {
+                    if !Self::price_crosses(order.side, order.kind, order.price, *price) {
+                        break;
+                    }
+                    total = total
+                        .checked_add(lvl.total_qty)
+                        .ok_or(EngineError::ArithmeticOverflow)?;
+                    if total >= order.qty {
+                        return Ok(total);
+                    }
+                }
+            }
+            Side::Ask => {
+                for (Reverse(price), lvl) in &self.bids {
+                    if !Self::price_crosses(order.side, order.kind, order.price, *price) {
+                        break;
+                    }
+                    total = total
+                        .checked_add(lvl.total_qty)
+                        .ok_or(EngineError::ArithmeticOverflow)?;
+                    if total >= order.qty {
+                        return Ok(total);
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Submits a validated Limit, Market, IOC, or FOK order.
+    pub fn submit(&mut self, order: &Order, next_seq: &mut u64) -> Result<Vec<Fill>, EngineError> {
+        order.validate()?;
+        if self.id_to_slot.contains_key(&order.id) {
+            return Err(EngineError::DuplicateOrderId(order.id));
+        }
+        if order.kind == OrderKind::Fok {
+            let avail = self.available_qty_for(order)?;
+            if avail < order.qty {
+                return Err(EngineError::FokRejected(order.id));
+            }
+        }
+        self.submit_basic(order, next_seq)
+    }
+}
