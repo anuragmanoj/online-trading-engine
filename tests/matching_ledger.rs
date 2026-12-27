@@ -131,7 +131,7 @@ fn market_ioc_and_fok_atomic_reject() {
 #[test]
 fn fok_scan_does_not_overflow_combined_large_qty() {
     let sym = SymbolId::new("BIG").unwrap();
-    let mut book = OrderBook::new(sym);
+    let mut book = OrderBook::new(sym.clone());
     let mut seq = 1u64;
     let half_max = FixedDec::from_raw(i128::MAX / 2 + 10);
 
