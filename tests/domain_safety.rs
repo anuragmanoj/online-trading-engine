@@ -25,8 +25,8 @@ fn fixed_dec_parse_arithmetic_and_overflow() {
     assert_eq!(dec("-1").checked_div(dec("3")), Some(dec("-0.33333333")));
     assert_eq!(dec("10").checked_div(dec("0")), None);
 
-    // Wide intermediate product without spurious overflow.
-    let big = FixedDec::from_raw(10_000_000_000_000_000_000_000);
+    // Wide intermediate product exceeding i128::MAX without spurious overflow.
+    let big = FixedDec::from_raw(i128::MAX / 2);
     assert_eq!(big.checked_mul_div(dec("10"), dec("10")), Some(big));
 
     // Strict overflow detection and >8 fractional digit rejection.

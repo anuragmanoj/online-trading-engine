@@ -64,10 +64,14 @@ fn json_parser_guards_paper_flag_and_nesting() {
         parse_command(r#"{"cmd":"snapshot","cmd":"snapshot"}"#),
         Err(EngineError::ProtocolError(_))
     ));
-    let nested = format!("{}{}", "[".repeat(40), "]".repeat(40));
+    let nested = format!(
+        r#"{{"cmd":"snapshot","x":{}{}}}"#,
+        "[".repeat(40),
+        "]".repeat(40)
+    );
     assert!(matches!(
         parse_command(&nested),
-        Err(EngineError::ProtocolError(_))
+        Err(EngineError::ProtocolError(ref msg)) if msg.contains("nesting limit")
     ));
     assert!(matches!(
         parse_command(
