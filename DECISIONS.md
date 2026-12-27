@@ -41,3 +41,10 @@
 - **Summary:** Benchmark 50,000 synthetic L3 events in `benchmarks/bench.py` against a pure-Python `bisect`/`deque` reference engine using matching truncate-toward-zero fixed-point math, asserting byte-identical canonical state and SHA-256 digests, while reporting subprocess batch throughput separately from interactive pipe RTT.
 - **Rationale:** Separates end-to-end IPC/JSON overhead from in-memory matching so published throughput and latency numbers reflect the actual boundary tested without apples-to-oranges claims.
 - **Alternatives considered:** Stripping JSON/calendar/risk from the Rust benchmark binary (rejected because the CLI boundary is the shipped verification target).
+
+## ADR-007: Compact Fixed-Width Binary Framing (`OTEB` v1) & In-Engine Benchmark Mode
+- **Status:** Accepted
+- **Date:** 2026-12-27
+- **Summary:** Add a zero-dependency, `#![forbid(unsafe_code)]` fixed-width binary event codec (`src/wire_bin.rs`: 8-byte header with `OTEB` magic, version `1`, and frame size `80`; 80-byte little-endian records with checked `i128` `FixedDec` decoding and fail-closed `paper: u8 != 1 -> LiveExecutionForbiddenError`) exposed via `--binary` and `--bench-native` CLI modes.
+- **Rationale:** Removes per-order JSON parsing and stdout pipe formatting overhead so callers and benchmarks can measure both compact binary-wire subprocess throughput and pure in-engine L3 matching throughput (`engine_elapsed_ns`) while keeping NYSE DST calendar checks, pre-trade risk guards, atomic ledger accounting, and byte-identical canonical SHA-256 parity with NDJSON and Python.
+- **Alternatives considered:** External binary serialization crates (`bincode`, `prost`, `flatbuffers`, rejected under ADR-001 zero-dependency rule) or variable-length TLV frames (rejected because fixed 80-byte naturally aligned frames simplify strict zero-padding validation and eliminate framing ambiguity).

@@ -1,4 +1,4 @@
-"""Reproducible L3 matching benchmark comparing pure-Python bisect/deque vs Rust NDJSON CLI."""
+"""Reproducible L3 matching benchmark comparing pure-Python bisect/deque vs Rust CLI (NDJSON, binary wire, and in-engine)."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,7 @@ import json
 import math
 import platform
 import random
+import struct
 import subprocess
 import sys
 import time
@@ -22,6 +23,18 @@ SCALE = 100_000_000
 SYMBOLS = ("AAPL", "MSFT", "NVDA", "SPY")
 NYSE_OPEN_TS_NS = 1_781_532_000_000_000_000  # 2026-06-15T14:00:00Z (EDT 10:00)
 DEFAULT_INITIAL_CASH = 10_000_000 * SCALE
+
+BIN_MAGIC = b"OTEB"
+BIN_VERSION = 1
+BIN_FRAME_SIZE = 80
+TAG_SUBMIT = 1
+TAG_CANCEL = 2
+TAG_SNAPSHOT = 3
+SIDE_CODES = {"bid": 0, "ask": 1}
+KIND_CODES = {"limit": 0, "market": 1, "ioc": 2, "fok": 3}
+HEADER_STRUCT = struct.Struct("<4sHH")
+FRAME_STRUCT = struct.Struct("<BBBBBBHQQQQqQq16s")
+assert FRAME_STRUCT.size == BIN_FRAME_SIZE
 
 
 def trunc_div(a: int, b: int) -> int:
@@ -388,6 +401,69 @@ def to_ndjson(events: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _split_i128(val: int) -> tuple[int, int]:
+    if val <= -(1 << 127) or val >= (1 << 127):
+        raise ValueError(f"i128 out of checked symmetric range: {val}")
+    return (val & 0xFFFFFFFFFFFFFFFF, val >> 64)
+
+
+def to_binary_stream(events: list[dict[str, Any]], include_snapshot: bool = True) -> bytes:
+    n_frames = len(events) + (1 if include_snapshot else 0)
+    buf = bytearray(HEADER_STRUCT.size + n_frames * BIN_FRAME_SIZE)
+    HEADER_STRUCT.pack_into(buf, 0, BIN_MAGIC, BIN_VERSION, BIN_FRAME_SIZE)
+    offset = HEADER_STRUCT.size
+    for ev in events:
+        if ev["cmd"] == "cancel":
+            FRAME_STRUCT.pack_into(
+                buf,
+                offset,
+                TAG_CANCEL,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                ev["id"],
+                0,
+                ev["ts_ns"],
+                0,
+                0,
+                0,
+                0,
+                b"",
+            )
+        else:
+            sym_bytes = ev["symbol"].encode("ascii")
+            if not 1 <= len(sym_bytes) <= 16:
+                raise ValueError(f"invalid binary symbol length: {len(sym_bytes)}")
+            p_lo, p_hi = _split_i128(ev["_price_raw"])
+            q_lo, q_hi = _split_i128(ev["_qty_raw"])
+            FRAME_STRUCT.pack_into(
+                buf,
+                offset,
+                TAG_SUBMIT,
+                1 if ev.get("paper") is True else 0,
+                SIDE_CODES[ev["side"]],
+                KIND_CODES[ev["kind"]],
+                0,
+                len(sym_bytes),
+                0,
+                ev["id"],
+                ev["account_id"],
+                ev["ts_ns"],
+                p_lo,
+                p_hi,
+                q_lo,
+                q_hi,
+                sym_bytes,
+            )
+        offset += BIN_FRAME_SIZE
+    if include_snapshot:
+        FRAME_STRUCT.pack_into(buf, offset, TAG_SNAPSHOT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b"")
+    return bytes(buf)
+
+
 def pct(sorted_vals: list[float], p: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -442,12 +518,93 @@ def run_rust_batch(ndjson: str, n_events: int, binary: Path) -> tuple[dict[str, 
     metrics = {
         "events": n_events,
         "elapsed_s": round(elapsed_s, 4),
-        "orders_per_sec": round(n_events / elapsed_s, 1),
+        "orders_per_sec": round(n_events / max(elapsed_s, 1e-9), 1),
         "fills": snap["fill_count"],
         "avg_us_per_event": round((elapsed_s / n_events) * 1_000_000.0, 2),
         "state_hash": digest,
     }
     return metrics, canon, digest
+
+
+def run_rust_binary_batch(bin_payload: bytes, n_events: int, binary: Path) -> tuple[dict[str, Any], str, str]:
+    cmd = [
+        str(binary),
+        "--market",
+        "NYSE",
+        "--stp",
+        "cancel_newest",
+        "--initial-cash",
+        "10000000",
+        "--binary",
+        "--batch",
+    ]
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, input=bin_payload, capture_output=True, timeout=60.0, check=True)
+    elapsed_s = time.perf_counter() - t0
+    lines = proc.stdout.decode("utf-8").splitlines()
+    snap = json.loads(lines[-1])
+    canon = snap["canonical"]
+    digest = snap["state_hash"]
+    metrics = {
+        "events": n_events,
+        "elapsed_s": round(elapsed_s, 4),
+        "orders_per_sec": round(n_events / max(elapsed_s, 1e-9), 1),
+        "fills": snap["fill_count"],
+        "avg_us_per_event": round((elapsed_s / n_events) * 1_000_000.0, 2),
+        "state_hash": digest,
+    }
+    return metrics, canon, digest
+
+
+def run_rust_binary_native(
+    bin_payload: bytes, n_events: int, binary: Path
+) -> tuple[dict[str, Any], dict[str, Any], str, str]:
+    cmd = [
+        str(binary),
+        "--market",
+        "NYSE",
+        "--stp",
+        "cancel_newest",
+        "--initial-cash",
+        "10000000",
+        "--binary",
+        "--bench-native",
+    ]
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, input=bin_payload, capture_output=True, timeout=60.0, check=True)
+    wall_s = time.perf_counter() - t0
+    report = json.loads(proc.stdout.decode("utf-8").strip())
+    if not report.get("ok") or report.get("events") != n_events:
+        raise RuntimeError(f"unexpected bench-native report: {report}")
+    canon = report["canonical"]
+    digest = report["state_hash"]
+    engine_ns = int(report["engine_elapsed_ns"])
+    decode_ns = int(report["decode_ns"])
+    engine_s = engine_ns / 1_000_000_000.0
+
+    subproc_metrics = {
+        "events": n_events,
+        "elapsed_s": round(wall_s, 4),
+        "orders_per_sec": round(n_events / max(wall_s, 1e-9), 1),
+        "fills": report["fill_count"],
+        "avg_us_per_event": round((wall_s / n_events) * 1_000_000.0, 2),
+        "decode_ms": round(decode_ns / 1_000_000.0, 3),
+        "state_hash": digest,
+    }
+    engine_metrics = {
+        "events": n_events,
+        "elapsed_s": round(engine_s, 5),
+        "engine_elapsed_ns": engine_ns,
+        "decode_ns": decode_ns,
+        "orders_per_sec": round(n_events / max(engine_s, 1e-9), 1),
+        "fills": report["fill_count"],
+        "ok_count": report["ok_count"],
+        "order_not_found_count": report["order_not_found_count"],
+        "error_count": report["error_count"],
+        "avg_us_per_event": round((engine_s / n_events) * 1_000_000.0, 3),
+        "state_hash": digest,
+    }
+    return subproc_metrics, engine_metrics, canon, digest
 
 
 def run_rust_interactive_rtt(events: list[dict[str, Any]], binary: Path) -> dict[str, Any]:
@@ -474,6 +631,50 @@ def run_rust_interactive_rtt(events: list[dict[str, Any]], binary: Path) -> dict
     }
 
 
+def verify_binary_encoder_guards(binary: Path) -> None:
+    """Verify Python binary codec enforces checked i128 bounds and strict paper bools."""
+    for bad in (-(1 << 127), 1 << 127):
+        try:
+            _split_i128(bad)
+            raise AssertionError(f"_split_i128 accepted out-of-range value: {bad}")
+        except ValueError:
+            pass
+    _split_i128(-(1 << 127) + 1)
+    _split_i128((1 << 127) - 1)
+
+    for bad_paper in (False, 0, 1, 1.0, "false", "true", 2, None):
+        sample = [
+            {
+                "cmd": "submit",
+                "id": 1,
+                "account_id": 1,
+                "symbol": "AAPL",
+                "side": "bid",
+                "kind": "limit",
+                "price": "100",
+                "qty": "1",
+                "ts_ns": NYSE_OPEN_TS_NS,
+                "paper": bad_paper,
+                "_price_raw": 100 * SCALE,
+                "_qty_raw": SCALE,
+            }
+        ]
+        payload = to_binary_stream(sample, include_snapshot=False)
+        if payload[HEADER_STRUCT.size + 1] != 0:
+            raise RuntimeError(f"non-True paper coerced to 1: {bad_paper!r}")
+        proc = subprocess.run(
+            [str(binary), "--market", "NYSE", "--binary", "--bench-native"],
+            input=payload,
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+        )
+        if proc.returncode == 0 or b"LiveExecutionForbiddenError" not in proc.stdout:
+            raise RuntimeError(
+                f"expected LiveExecutionForbiddenError for paper={bad_paper!r}, got rc={proc.returncode}"
+            )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark Python L3 baseline vs Rust NDJSON CLI.")
     parser.add_argument("--orders", type=int, default=50000)
@@ -483,6 +684,10 @@ def main() -> None:
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--write-results", action="store_true")
     args = parser.parse_args()
+    if args.orders <= 0:
+        parser.error("--orders must be > 0")
+    if args.rtt_sample <= 0:
+        parser.error("--rtt-sample must be > 0")
 
     if not args.binary.exists():
         print(f"error: release binary not found at {args.binary}; run `cargo build --release`", file=sys.stderr)
@@ -490,14 +695,25 @@ def main() -> None:
 
     events = generate_events(args.orders, seed=args.seed)
     ndjson = to_ndjson(events)
+    bin_stream = to_binary_stream(events, include_snapshot=True)
+    bin_native_stream = to_binary_stream(events, include_snapshot=False)
 
     py_metrics, py_canon, py_hash = run_python_baseline(events)
     rs_metrics, rs_canon, rs_hash = run_rust_batch(ndjson, args.orders, args.binary)
+    rs_bin_metrics, rs_bin_canon, rs_bin_hash = run_rust_binary_batch(bin_stream, args.orders, args.binary)
+    rs_native_sub, rs_engine, rs_native_canon, rs_native_hash = run_rust_binary_native(
+        bin_native_stream, args.orders, args.binary
+    )
     rtt_sample = events[: min(args.rtt_sample, len(events))]
     rs_rtt = run_rust_interactive_rtt(rtt_sample, args.binary)
 
     speedup = round(rs_metrics["orders_per_sec"] / py_metrics["orders_per_sec"], 2)
-    exact_match = (py_canon == rs_canon) and (py_hash == rs_hash)
+    bin_batch_speedup = round(rs_bin_metrics["orders_per_sec"] / py_metrics["orders_per_sec"], 2)
+    bin_sub_speedup = round(rs_native_sub["orders_per_sec"] / py_metrics["orders_per_sec"], 2)
+    in_engine_speedup = round(rs_engine["orders_per_sec"] / py_metrics["orders_per_sec"], 2)
+    canonical_match = py_canon == rs_canon == rs_bin_canon == rs_native_canon
+    sha256_match = py_hash == rs_hash == rs_bin_hash == rs_native_hash
+    exact_match = canonical_match and sha256_match
 
     report = {
         "orders": args.orders,
@@ -510,22 +726,37 @@ def main() -> None:
         },
         "python_baseline": py_metrics,
         "rust_batch_subprocess": rs_metrics,
+        "rust_binary_batch_subprocess": rs_bin_metrics,
+        "rust_binary_native_subprocess": rs_native_sub,
+        "rust_in_engine": rs_engine,
         "rust_interactive_rtt_sample": rs_rtt,
         "batch_speedup_vs_python": speedup,
-        "canonical_match": py_canon == rs_canon,
-        "sha256_match": py_hash == rs_hash,
+        "binary_batch_speedup_vs_python": bin_batch_speedup,
+        "binary_subprocess_speedup_vs_python": bin_sub_speedup,
+        "in_engine_speedup_vs_python": in_engine_speedup,
+        "canonical_match": canonical_match,
+        "sha256_match": sha256_match,
     }
 
     print(json.dumps(report, indent=2))
 
+    if args.verify:
+        verify_binary_encoder_guards(args.binary)
+
     if args.verify and not exact_match:
-        py_lines = py_canon.splitlines()
-        rs_lines = rs_canon.splitlines()
-        for idx, (a, b) in enumerate(zip(py_lines, rs_lines)):
-            if a != b:
-                print(f"Mismatch at line {idx}:\n  py: {a}\n  rs: {b}", file=sys.stderr)
-                break
-        print(f"Hash mismatch: py={py_hash} rs={rs_hash}", file=sys.stderr)
+        for label, cand_canon, cand_hash in [
+            ("rust_ndjson", rs_canon, rs_hash),
+            ("rust_binary_batch", rs_bin_canon, rs_bin_hash),
+            ("rust_binary_native", rs_native_canon, rs_native_hash),
+        ]:
+            if cand_canon != py_canon or cand_hash != py_hash:
+                py_lines = py_canon.splitlines()
+                rs_lines = cand_canon.splitlines()
+                for idx, (a, b) in enumerate(zip(py_lines, rs_lines)):
+                    if a != b:
+                        print(f"Mismatch ({label}) at line {idx}:\n  py: {a}\n  rs: {b}", file=sys.stderr)
+                        break
+                print(f"Hash mismatch ({label}): py={py_hash} rs={cand_hash}", file=sys.stderr)
         sys.exit(1)
 
     if args.write_results:
@@ -539,11 +770,14 @@ def main() -> None:
             f"- **Parity:** `canonical_match={report['canonical_match']}`, `sha256_match={report['sha256_match']}` (`{rs_hash}`)\n\n"
             "| Runner | Events | Elapsed (s) | Orders/sec | Mean (µs) | p50 (µs) | p99 (µs) | Fills |\n"
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
-            f"| Pure Python (`bisect`/`deque`) | {py_metrics['events']:,} | {py_metrics['elapsed_s']:.4f} | {py_metrics['orders_per_sec']:,.1f} | {round((py_metrics['elapsed_s'] / py_metrics['events']) * 1_000_000.0, 2):.2f} | {py_metrics['p50_us']:.2f} | {py_metrics['p99_us']:.2f} | {py_metrics['fills']:,} |\n"
-            f"| Rust NDJSON CLI (`--batch`) | {rs_metrics['events']:,} | {rs_metrics['elapsed_s']:.4f} | {rs_metrics['orders_per_sec']:,.1f} | {rs_metrics['avg_us_per_event']:.2f} | n/a | n/a | {rs_metrics['fills']:,} |\n"
+            f"| Pure Python (`bisect`/`deque`, in-memory) | {py_metrics['events']:,} | {py_metrics['elapsed_s']:.4f} | {py_metrics['orders_per_sec']:,.1f} | {round((py_metrics['elapsed_s'] / py_metrics['events']) * 1_000_000.0, 2):.2f} | {py_metrics['p50_us']:.2f} | {py_metrics['p99_us']:.2f} | {py_metrics['fills']:,} |\n"
+            f"| Rust NDJSON CLI (`--batch`, subprocess) | {rs_metrics['events']:,} | {rs_metrics['elapsed_s']:.4f} | {rs_metrics['orders_per_sec']:,.1f} | {rs_metrics['avg_us_per_event']:.2f} | n/a | n/a | {rs_metrics['fills']:,} |\n"
+            f"| Rust Binary CLI (`--binary --batch`, subprocess) | {rs_bin_metrics['events']:,} | {rs_bin_metrics['elapsed_s']:.4f} | {rs_bin_metrics['orders_per_sec']:,.1f} | {rs_bin_metrics['avg_us_per_event']:.2f} | n/a | n/a | {rs_bin_metrics['fills']:,} |\n"
+            f"| Rust Binary CLI (`--binary --bench-native`, subprocess wall) | {rs_native_sub['events']:,} | {rs_native_sub['elapsed_s']:.4f} | {rs_native_sub['orders_per_sec']:,.1f} | {rs_native_sub['avg_us_per_event']:.2f} | n/a | n/a | {rs_native_sub['fills']:,} |\n"
+            f"| Rust In-Engine (`--binary --bench-native`, engine timer) | {rs_engine['events']:,} | {rs_engine['elapsed_s']:.5f} | {rs_engine['orders_per_sec']:,.1f} | {rs_engine['avg_us_per_event']:.3f} | n/a | n/a | {rs_engine['fills']:,} |\n"
             f"| Rust NDJSON CLI (interactive pipe RTT) | {rs_rtt['events']:,} | {rs_rtt['elapsed_s']:.4f} | {rs_rtt['orders_per_sec']:,.1f} | {round((rs_rtt['elapsed_s'] / rs_rtt['events']) * 1_000_000.0, 2):.2f} | {rs_rtt['p50_us']:.2f} | {rs_rtt['p99_us']:.2f} | sample |\n\n"
-            f"- **End-to-end subprocess batch speedup vs pure Python:** `{speedup}x`\n\n"
-            "> **Methodology note:** The pure-Python baseline operates on pre-parsed in-memory dicts without JSON decoding/encoding, pipe IPC, session-calendar checks, or pre-trade risk guards. The Rust runner executes end-to-end through `subprocess.run` over pipes including process spawn, NDJSON parsing, NYSE DST calendar validation, risk checks, L3 matching, atomic ledger updates, and JSON response serialization.\n"
+            f"- **Speedups vs pure Python (in-memory):** NDJSON `--batch` `{speedup:.2f}x` | Binary `--binary --batch` `{bin_batch_speedup:.2f}x` | Binary `--bench-native` subprocess `{bin_sub_speedup:.2f}x` | Rust in-engine matching `{in_engine_speedup:.2f}x`\n\n"
+            "> **Methodology note:** The pure-Python baseline operates on pre-parsed in-memory dicts without wire decoding, pipe IPC, session-calendar checks, or pre-trade risk guards. All Rust modes enforce the NYSE DST session calendar, pre-trade risk checks, STP `cancel_newest`, and atomic ledger accounting, and produce byte-identical canonical state and SHA-256 digests. `--binary --bench-native` separates wire decoding (`decode_ns`) and process/pipe wall time from pure in-engine matching (`engine_elapsed_ns`).\n"
         )
         (out_dir / "latest.md").write_text(md, encoding="utf-8")
 

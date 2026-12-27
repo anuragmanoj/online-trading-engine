@@ -8,6 +8,7 @@ pub mod error;
 pub mod json;
 pub mod ledger;
 pub mod risk;
+pub mod wire_bin;
 
 pub use book::{BookSnapshot, LevelSnapshot, OrderBook, RestingOrderView, SubmitOutcome};
 pub use calendar::Market;
