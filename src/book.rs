@@ -114,6 +114,9 @@ impl OrderBook {
         limit_price: FixedDec,
         qty: FixedDec,
     ) -> Option<FixedDec> {
+        if !qty.is_positive() {
+            return None;
+        }
         let mut rem = qty;
         let mut worst = None;
         match side {
@@ -313,7 +316,12 @@ impl OrderBook {
         }
     }
 
-    fn preflight_seq(&self, order: &Order, next_seq: u64) -> Result<(), EngineError> {
+    fn preflight_seq(
+        &self,
+        order: &Order,
+        stp: StpPolicy,
+        next_seq: u64,
+    ) -> Result<(), EngineError> {
         let active_upper = self.id_to_slot.len() as u64;
         if u64::MAX - next_seq >= active_upper {
             return Ok(());
@@ -331,8 +339,15 @@ impl OrderBook {
                 if remaining.is_zero() {
                     return Ok(false);
                 }
-                let maker_qty = self.arena[entry.slot_idx].qty;
-                let fq = remaining.min(maker_qty);
+                let slot = &self.arena[entry.slot_idx];
+                if slot.account_id == order.account_id {
+                    match stp {
+                        StpPolicy::None => {}
+                        StpPolicy::CancelNewest => return Ok(false),
+                        StpPolicy::CancelOldest => continue,
+                    }
+                }
+                let fq = remaining.min(slot.qty);
                 remaining = remaining
                     .checked_sub(fq)
                     .ok_or(EngineError::ArithmeticOverflow)?;
@@ -380,7 +395,7 @@ impl OrderBook {
         if self.id_to_slot.contains_key(&order.id) {
             return Err(EngineError::DuplicateOrderId(order.id));
         }
-        self.preflight_seq(order, *next_seq)?;
+        self.preflight_seq(order, StpPolicy::None, *next_seq)?;
         let mut remaining = order.qty;
         let mut fills = Vec::new();
         self.match_against_opposite(order, &mut remaining, next_seq, &mut fills)?;
@@ -572,36 +587,7 @@ impl OrderBook {
 
     /// Pre-scans opposite liquidity for an FOK order without mutating book state.
     pub fn available_qty_for(&self, order: &Order) -> Result<FixedDec, EngineError> {
-        let mut total = FixedDec::ZERO;
-        match order.side {
-            Side::Bid => {
-                for (price, lvl) in &self.asks {
-                    if !Self::price_crosses(order.side, order.kind, order.price, *price) {
-                        break;
-                    }
-                    total = total
-                        .checked_add(lvl.total_qty)
-                        .ok_or(EngineError::ArithmeticOverflow)?;
-                    if total >= order.qty {
-                        return Ok(total);
-                    }
-                }
-            }
-            Side::Ask => {
-                for (Reverse(price), lvl) in &self.bids {
-                    if !Self::price_crosses(order.side, order.kind, order.price, *price) {
-                        break;
-                    }
-                    total = total
-                        .checked_add(lvl.total_qty)
-                        .ok_or(EngineError::ArithmeticOverflow)?;
-                    if total >= order.qty {
-                        return Ok(total);
-                    }
-                }
-            }
-        }
-        Ok(total)
+        self.available_qty_with_stp(order, StpPolicy::None)
     }
 
     /// Submits a validated Limit, Market, IOC, or FOK order.
@@ -658,8 +644,13 @@ impl OrderBook {
                         StpPolicy::CancelOldest => continue,
                     }
                 }
+                let needed = order
+                    .qty
+                    .checked_sub(total)
+                    .ok_or(EngineError::ArithmeticOverflow)?;
+                let take = slot.qty.min(needed);
                 total = total
-                    .checked_add(slot.qty)
+                    .checked_add(take)
                     .ok_or(EngineError::ArithmeticOverflow)?;
                 if total >= order.qty {
                     return Ok(false);
@@ -709,7 +700,7 @@ impl OrderBook {
                 return Err(EngineError::FokRejected(order.id));
             }
         }
-        self.preflight_seq(order, *next_seq)?;
+        self.preflight_seq(order, stp, *next_seq)?;
 
         let mut remaining = order.qty;
         let mut outcome = SubmitOutcome::default();
