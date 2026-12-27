@@ -10,8 +10,7 @@ fn dec(s: &str) -> FixedDec {
 }
 
 fn order(
-    id: u64,
-    account_id: u64,
+    (id, account_id): (u64, u64),
     symbol: &str,
     side: Side,
     kind: OrderKind,
@@ -40,21 +39,21 @@ fn fifo_matching_and_partial_fills() {
 
     assert!(book
         .submit(
-            &order(1, 10, "AAPL", Side::Ask, OrderKind::Limit, "100", "5", 1),
+            &order((1, 10), "AAPL", Side::Ask, OrderKind::Limit, "100", "5", 1),
             &mut seq
         )
         .unwrap()
         .is_empty());
     assert!(book
         .submit(
-            &order(2, 11, "AAPL", Side::Ask, OrderKind::Limit, "100", "7", 2),
+            &order((2, 11), "AAPL", Side::Ask, OrderKind::Limit, "100", "7", 2),
             &mut seq
         )
         .unwrap()
         .is_empty());
     let fills = book
         .submit(
-            &order(3, 12, "AAPL", Side::Bid, OrderKind::Limit, "101", "8", 3),
+            &order((3, 12), "AAPL", Side::Bid, OrderKind::Limit, "101", "8", 3),
             &mut seq,
         )
         .unwrap();
@@ -85,7 +84,7 @@ fn market_ioc_and_fok_atomic_reject() {
     );
 
     book.submit(
-        &order(1, 1, "MSFT", Side::Ask, OrderKind::Limit, "200", "5", 1),
+        &order((1, 1), "MSFT", Side::Ask, OrderKind::Limit, "200", "5", 1),
         &mut seq,
     )
     .unwrap();
@@ -93,7 +92,7 @@ fn market_ioc_and_fok_atomic_reject() {
 
     let err = book
         .submit(
-            &order(2, 2, "MSFT", Side::Bid, OrderKind::Fok, "200", "6", 2),
+            &order((2, 2), "MSFT", Side::Bid, OrderKind::Fok, "200", "6", 2),
             &mut seq,
         )
         .unwrap_err();
@@ -103,7 +102,7 @@ fn market_ioc_and_fok_atomic_reject() {
 
     let ioc_fills = book
         .submit(
-            &order(3, 2, "MSFT", Side::Bid, OrderKind::Ioc, "200", "8", 3),
+            &order((3, 2), "MSFT", Side::Bid, OrderKind::Ioc, "200", "8", 3),
             &mut seq,
         )
         .unwrap();
@@ -113,13 +112,13 @@ fn market_ioc_and_fok_atomic_reject() {
     assert_eq!(book.best_ask(), None);
 
     book.submit(
-        &order(4, 1, "MSFT", Side::Bid, OrderKind::Limit, "199", "3", 4),
+        &order((4, 1), "MSFT", Side::Bid, OrderKind::Limit, "199", "3", 4),
         &mut seq,
     )
     .unwrap();
     let mkt = book
         .submit(
-            &order(5, 2, "MSFT", Side::Ask, OrderKind::Market, "0", "10", 5),
+            &order((5, 2), "MSFT", Side::Ask, OrderKind::Market, "0", "10", 5),
             &mut seq,
         )
         .unwrap();
@@ -182,14 +181,14 @@ fn stp_cancel_newest_and_cancel_oldest() {
     let mut seq = 1u64;
 
     book.submit_with_stp(
-        &order(1, 7, "NVDA", Side::Ask, OrderKind::Limit, "50", "5", 1),
+        &order((1, 7), "NVDA", Side::Ask, OrderKind::Limit, "50", "5", 1),
         StpPolicy::CancelNewest,
         &mut seq,
     )
     .unwrap();
     let out_new = book
         .submit_with_stp(
-            &order(2, 7, "NVDA", Side::Bid, OrderKind::Limit, "50", "10", 2),
+            &order((2, 7), "NVDA", Side::Bid, OrderKind::Limit, "50", "10", 2),
             StpPolicy::CancelNewest,
             &mut seq,
         )
@@ -200,14 +199,14 @@ fn stp_cancel_newest_and_cancel_oldest() {
     assert_eq!(book.best_ask(), Some(dec("50")));
 
     book.submit_with_stp(
-        &order(3, 8, "NVDA", Side::Ask, OrderKind::Limit, "50", "4", 3),
+        &order((3, 8), "NVDA", Side::Ask, OrderKind::Limit, "50", "4", 3),
         StpPolicy::CancelOldest,
         &mut seq,
     )
     .unwrap();
     let out_old = book
         .submit_with_stp(
-            &order(4, 7, "NVDA", Side::Bid, OrderKind::Limit, "50", "6", 4),
+            &order((4, 7), "NVDA", Side::Bid, OrderKind::Limit, "50", "6", 4),
             StpPolicy::CancelOldest,
             &mut seq,
         )
@@ -227,20 +226,20 @@ fn symbol_mismatch_and_seq_overflow_are_atomic() {
 
     // Crossing and non-crossing symbol mismatch rejected before mutation.
     book.submit(
-        &order(1, 1, "AAPL", Side::Ask, OrderKind::Limit, "100", "2", 1),
+        &order((1, 1), "AAPL", Side::Ask, OrderKind::Limit, "100", "2", 1),
         &mut seq,
     )
     .unwrap();
     assert!(matches!(
         book.submit(
-            &order(2, 2, "GOOG", Side::Bid, OrderKind::Limit, "100", "2", 2),
+            &order((2, 2), "GOOG", Side::Bid, OrderKind::Limit, "100", "2", 2),
             &mut seq
         ),
         Err(EngineError::InvalidOrder(_))
     ));
     assert!(matches!(
         book.submit(
-            &order(3, 2, "GOOG", Side::Bid, OrderKind::Limit, "90", "2", 3),
+            &order((3, 2), "GOOG", Side::Bid, OrderKind::Limit, "90", "2", 3),
             &mut seq
         ),
         Err(EngineError::InvalidOrder(_))
@@ -248,12 +247,12 @@ fn symbol_mismatch_and_seq_overflow_are_atomic() {
 
     // Near u64::MAX with CancelOldest skipping a self-order before 2 smaller fills.
     book.submit(
-        &order(10, 99, "AAPL", Side::Ask, OrderKind::Limit, "99", "50", 4),
+        &order((10, 99), "AAPL", Side::Ask, OrderKind::Limit, "99", "50", 4),
         &mut seq,
     )
     .unwrap();
     book.submit(
-        &order(11, 2, "AAPL", Side::Ask, OrderKind::Limit, "100", "1", 5),
+        &order((11, 2), "AAPL", Side::Ask, OrderKind::Limit, "100", "1", 5),
         &mut seq,
     )
     .unwrap();
@@ -261,7 +260,7 @@ fn symbol_mismatch_and_seq_overflow_are_atomic() {
     let mut near_max = u64::MAX - 1;
     let err = book
         .submit_with_stp(
-            &order(12, 99, "AAPL", Side::Bid, OrderKind::Limit, "101", "5", 6),
+            &order((12, 99), "AAPL", Side::Bid, OrderKind::Limit, "101", "5", 6),
             StpPolicy::CancelOldest,
             &mut near_max,
         )
@@ -292,18 +291,18 @@ fn free_list_recycles_slots_without_aliasing() {
 
     // Reusing an order ID after cancel must not alias stale tombstones.
     book.submit(
-        &order(1, 1, "IBM", Side::Bid, OrderKind::Limit, "100", "3", 51),
+        &order((1, 1), "IBM", Side::Bid, OrderKind::Limit, "100", "3", 51),
         &mut seq,
     )
     .unwrap();
     book.submit(
-        &order(2, 1, "IBM", Side::Bid, OrderKind::Limit, "100", "4", 52),
+        &order((2, 1), "IBM", Side::Bid, OrderKind::Limit, "100", "4", 52),
         &mut seq,
     )
     .unwrap();
     book.cancel(1).unwrap();
     book.submit(
-        &order(1, 2, "IBM", Side::Bid, OrderKind::Limit, "100", "2", 53),
+        &order((1, 2), "IBM", Side::Bid, OrderKind::Limit, "100", "2", 53),
         &mut seq,
     )
     .unwrap();
@@ -321,8 +320,7 @@ fn ledger_conservation_vwap_flip_and_monotonic_engine() {
     // Long 10 @ 100, then long 10 @ 120 => avg 110; sell 30 @ 130 => close 20 (+400), short 10 @ 130.
     engine
         .submit(&order(
-            1,
-            2,
+            (1, 2),
             "SPY",
             Side::Ask,
             OrderKind::Limit,
@@ -333,8 +331,7 @@ fn ledger_conservation_vwap_flip_and_monotonic_engine() {
         .unwrap();
     engine
         .submit(&order(
-            2,
-            1,
+            (2, 1),
             "SPY",
             Side::Bid,
             OrderKind::Limit,
@@ -345,8 +342,7 @@ fn ledger_conservation_vwap_flip_and_monotonic_engine() {
         .unwrap();
     engine
         .submit(&order(
-            3,
-            2,
+            (3, 2),
             "SPY",
             Side::Ask,
             OrderKind::Limit,
@@ -357,8 +353,7 @@ fn ledger_conservation_vwap_flip_and_monotonic_engine() {
         .unwrap();
     engine
         .submit(&order(
-            4,
-            1,
+            (4, 1),
             "SPY",
             Side::Bid,
             OrderKind::Limit,
@@ -374,8 +369,7 @@ fn ledger_conservation_vwap_flip_and_monotonic_engine() {
 
     engine
         .submit(&order(
-            5,
-            2,
+            (5, 2),
             "SPY",
             Side::Bid,
             OrderKind::Limit,
@@ -386,8 +380,7 @@ fn ledger_conservation_vwap_flip_and_monotonic_engine() {
         .unwrap();
     engine
         .submit(&order(
-            6,
-            1,
+            (6, 1),
             "SPY",
             Side::Ask,
             OrderKind::Limit,
@@ -406,8 +399,7 @@ fn ledger_conservation_vwap_flip_and_monotonic_engine() {
     // Monotonic timestamp guard.
     assert!(matches!(
         engine.submit(&order(
-            7,
-            1,
+            (7, 1),
             "SPY",
             Side::Bid,
             OrderKind::Limit,
