@@ -642,7 +642,7 @@ def verify_binary_encoder_guards(binary: Path) -> None:
     _split_i128(-(1 << 127) + 1)
     _split_i128((1 << 127) - 1)
 
-    for bad_paper in (False, "false", "true", 2, None):
+    for bad_paper in (False, 0, 1, 1.0, "false", "true", 2, None):
         sample = [
             {
                 "cmd": "submit",
@@ -660,7 +660,8 @@ def verify_binary_encoder_guards(binary: Path) -> None:
             }
         ]
         payload = to_binary_stream(sample, include_snapshot=False)
-        assert payload[HEADER_STRUCT.size + 1] == 0, f"non-True paper coerced to 1: {bad_paper!r}"
+        if payload[HEADER_STRUCT.size + 1] != 0:
+            raise RuntimeError(f"non-True paper coerced to 1: {bad_paper!r}")
         proc = subprocess.run(
             [str(binary), "--market", "NYSE", "--binary", "--bench-native"],
             input=payload,
@@ -668,9 +669,10 @@ def verify_binary_encoder_guards(binary: Path) -> None:
             timeout=10.0,
             check=False,
         )
-        assert proc.returncode != 0 and b"LiveExecutionForbiddenError" in proc.stdout, (
-            f"expected LiveExecutionForbiddenError for paper={bad_paper!r}, got rc={proc.returncode}"
-        )
+        if proc.returncode == 0 or b"LiveExecutionForbiddenError" not in proc.stdout:
+            raise RuntimeError(
+                f"expected LiveExecutionForbiddenError for paper={bad_paper!r}, got rc={proc.returncode}"
+            )
 
 
 def main() -> None:

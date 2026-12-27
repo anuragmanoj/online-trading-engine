@@ -138,34 +138,21 @@ fn write_line(writer: &mut impl Write, line: &str, flush: bool) {
     }
 }
 
-fn finish_flush(writer: &mut impl Write) {
-    if let Err(e) = writer.flush() {
-        eprintln!("stdout flush error: {e}");
-        process::exit(1);
-    }
-}
-
 fn fail_closed(writer: &mut impl Write, err: &EngineError) -> ! {
     write_line(writer, &format_error(err), true);
     process::exit(1);
 }
 
-fn run_ndjson_stream(
+fn run_ndjson_stream_io(
     engine: &mut Engine,
     reader: &mut impl BufRead,
     writer: &mut impl Write,
     batch: bool,
-) {
+) -> io::Result<()> {
     let mut line = String::new();
     loop {
         line.clear();
-        let bytes = match reader.read_line(&mut line) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("stdin read error: {e}");
-                process::exit(1);
-            }
-        };
+        let bytes = reader.read_line(&mut line)?;
         if bytes == 0 {
             break;
         }
@@ -177,36 +164,67 @@ fn run_ndjson_stream(
             Ok(cmd) => dispatch_command(engine, cmd),
             Err(err) => (format_error(&err), false),
         };
-        write_line(writer, &response, !batch || is_snapshot);
+        write_line_io(writer, &response, !batch || is_snapshot)?;
     }
-    finish_flush(writer);
+    writer.flush()
+}
+
+fn run_ndjson_stream(
+    engine: &mut Engine,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    batch: bool,
+) {
+    if let Err(e) = run_ndjson_stream_io(engine, reader, writer, batch) {
+        eprintln!("ndjson stream I/O error: {e}");
+        process::exit(1);
+    }
+}
+
+enum BinaryStreamError {
+    Protocol(EngineError),
+    Io(io::Error),
+}
+
+fn run_binary_stream_io(
+    engine: &mut Engine,
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    batch: bool,
+) -> Result<(), BinaryStreamError> {
+    wire_bin::read_header(reader).map_err(BinaryStreamError::Protocol)?;
+    while let Some(raw) = wire_bin::read_raw_frame(reader).map_err(BinaryStreamError::Protocol)? {
+        match wire_bin::decode_frame(&raw) {
+            Ok(cmd) => {
+                let (response, is_snapshot) = dispatch_command(engine, cmd);
+                write_line_io(writer, &response, !batch || is_snapshot)
+                    .map_err(BinaryStreamError::Io)?;
+            }
+            Err(err @ EngineError::ProtocolError(_)) => {
+                return Err(BinaryStreamError::Protocol(err))
+            }
+            Err(err) => {
+                write_line_io(writer, &format_error(&err), !batch).map_err(BinaryStreamError::Io)?
+            }
+        }
+    }
+    writer.flush().map_err(BinaryStreamError::Io)
 }
 
 fn run_binary_stream(
     engine: &mut Engine,
-    reader: &mut impl io::Read,
+    reader: &mut impl Read,
     writer: &mut impl Write,
     batch: bool,
 ) {
-    if let Err(err) = wire_bin::read_header(reader) {
-        fail_closed(writer, &err);
-    }
-    loop {
-        let raw = match wire_bin::read_raw_frame(reader) {
-            Ok(Some(buf)) => buf,
-            Ok(None) => break,
-            Err(err) => fail_closed(writer, &err),
-        };
-        match wire_bin::decode_frame(&raw) {
-            Ok(cmd) => {
-                let (response, is_snapshot) = dispatch_command(engine, cmd);
-                write_line(writer, &response, !batch || is_snapshot);
-            }
-            Err(err @ EngineError::ProtocolError(_)) => fail_closed(writer, &err),
-            Err(err) => write_line(writer, &format_error(&err), !batch),
+    match run_binary_stream_io(engine, reader, writer, batch) {
+        Ok(()) => {}
+        Err(BinaryStreamError::Protocol(err)) => fail_closed(writer, &err),
+        Err(BinaryStreamError::Io(e)) => {
+            eprintln!("binary stream I/O error: {e}");
+            process::exit(1);
         }
     }
-    finish_flush(writer);
 }
 
 struct BenchStats {
@@ -391,10 +409,23 @@ mod tests {
     }
 
     #[test]
-    fn write_line_io_surfaces_flush_errors() {
-        let mut w = FailFlushWriter { buf: Vec::new() };
-        assert!(write_line_io(&mut w, "{\"ok\":true}", false).is_ok());
-        let err = write_line_io(&mut w, "{\"ok\":true}", true).unwrap_err();
+    fn batch_streams_surface_final_flush_errors() {
+        let mut engine_json = Engine::new(EngineConfig::default());
+        let mut ndjson_in = Cursor::new(b"{\"cmd\":\"reset\"}\n".as_slice());
+        let mut w_json = FailFlushWriter { buf: Vec::new() };
+        let err =
+            run_ndjson_stream_io(&mut engine_json, &mut ndjson_in, &mut w_json, true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        let mut engine_bin = Engine::new(EngineConfig::default());
+        let mut wire = Vec::new();
+        wire_bin::write_stream(&mut wire, &[Command::Reset]).unwrap();
+        let mut bin_in = Cursor::new(wire.as_slice());
+        let mut w_bin = FailFlushWriter { buf: Vec::new() };
+        let err = run_binary_stream_io(&mut engine_bin, &mut bin_in, &mut w_bin, true).unwrap_err();
+        assert!(matches!(
+            err,
+            BinaryStreamError::Io(ref e) if e.kind() == io::ErrorKind::BrokenPipe
+        ));
     }
 }

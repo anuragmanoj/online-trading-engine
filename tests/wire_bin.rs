@@ -93,6 +93,10 @@ fn binary_codec_roundtrips_all_commands_with_chunked_reads() {
             ts_ns: Some(TS0 + 10),
         },
         Command::Cancel { id: 2, ts_ns: None },
+        Command::Cancel {
+            id: 3,
+            ts_ns: Some(0),
+        },
         Command::KillSwitch { enabled: true },
         Command::KillSwitch { enabled: false },
         Command::Snapshot,
@@ -192,7 +196,7 @@ fn binary_codec_rejects_malformed_headers_frames_and_i128_min() {
         OrderKind::Limit,
     )))
     .unwrap();
-    let mut cases: Vec<([u8; FRAME_SIZE], bool)> = Vec::new();
+    let mut cases: Vec<[u8; FRAME_SIZE]> = Vec::new();
     for (idx, val) in [
         (0, 99),
         (2, 2),
@@ -205,26 +209,26 @@ fn binary_codec_rejects_malformed_headers_frames_and_i128_min() {
     ] {
         let mut f = base;
         f[idx] = val;
-        cases.push((f, true));
+        cases.push(f);
     }
     let mut bad_cancel = [0u8; FRAME_SIZE];
     bad_cancel[0] = TAG_CANCEL;
     bad_cancel[24] = 1; // ts_ns set while flags == 0
-    cases.push((bad_cancel, true));
+    cases.push(bad_cancel);
     let mut bad_snap = [0u8; FRAME_SIZE];
     bad_snap[0] = TAG_SNAPSHOT;
     bad_snap[1] = 1;
-    cases.push((bad_snap, true));
+    cases.push(bad_snap);
     let mut bad_reset = [0u8; FRAME_SIZE];
     bad_reset[0] = TAG_RESET;
     bad_reset[79] = 1;
-    cases.push((bad_reset, true));
+    cases.push(bad_reset);
     let mut bad_ks = [0u8; FRAME_SIZE];
     bad_ks[0] = TAG_KILL_SWITCH;
     bad_ks[4] = 2;
-    cases.push((bad_ks, true));
+    cases.push(bad_ks);
 
-    for (frame, _) in cases {
+    for frame in cases {
         assert!(matches!(
             decode_frame(&frame),
             Err(EngineError::ProtocolError(_))
