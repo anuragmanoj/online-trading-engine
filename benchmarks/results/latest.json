@@ -9,33 +9,33 @@
   },
   "python_baseline": {
     "events": 50000,
-    "elapsed_s": 0.0794,
-    "orders_per_sec": 629346.4,
+    "elapsed_s": 0.0849,
+    "orders_per_sec": 588673.6,
     "fills": 25411,
-    "p50_us": 0.92,
-    "p95_us": 5.0,
-    "p99_us": 7.42,
-    "max_us": 42.29,
+    "p50_us": 0.96,
+    "p95_us": 5.29,
+    "p99_us": 8.12,
+    "max_us": 280.0,
     "state_hash": "83dad3a8f8af60ef11b5c7ea9070e63ddf8fa2eabf8edad4e96e8b843060586d"
   },
   "rust_batch_subprocess": {
     "events": 50000,
-    "elapsed_s": 0.1536,
-    "orders_per_sec": 325500.0,
+    "elapsed_s": 0.1966,
+    "orders_per_sec": 254284.9,
     "fills": 25411,
-    "avg_us_per_event": 3.07,
+    "avg_us_per_event": 3.93,
     "state_hash": "83dad3a8f8af60ef11b5c7ea9070e63ddf8fa2eabf8edad4e96e8b843060586d"
   },
   "rust_interactive_rtt_sample": {
     "events": 5000,
-    "elapsed_s": 0.0863,
-    "orders_per_sec": 57950.2,
-    "p50_us": 14.79,
-    "p95_us": 22.08,
-    "p99_us": 32.0,
-    "max_us": 1491.04
+    "elapsed_s": 0.0867,
+    "orders_per_sec": 57638.1,
+    "p50_us": 14.25,
+    "p95_us": 23.33,
+    "p99_us": 42.13,
+    "max_us": 1323.79
   },
-  "batch_speedup_vs_python": 0.52,
+  "batch_speedup_vs_python": 0.43,
   "canonical_match": true,
   "sha256_match": true
 }
