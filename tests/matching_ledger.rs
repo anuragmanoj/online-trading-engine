@@ -279,7 +279,7 @@ fn free_list_recycles_slots_without_aliasing() {
 
     for i in 1..=50u64 {
         book.submit(
-            &order(i, 1, "IBM", Side::Bid, OrderKind::Limit, "100", "1", i),
+            &order((i, 1), "IBM", Side::Bid, OrderKind::Limit, "100", "1", i),
             &mut seq,
         )
         .unwrap();
