@@ -1,0 +1,18 @@
+[package]
+name = "online-trading-engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency, paper-only deterministic L3 order matching and ledger engine"
+publish = false
+
+[dependencies]
+
+[[bin]]
+name = "online-trading-engine"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
