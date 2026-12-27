@@ -7,7 +7,7 @@ pub mod error;
 pub mod ledger;
 pub mod risk;
 
-pub use book::{BookSnapshot, LevelSnapshot, OrderBook, RestingOrderView};
+pub use book::{BookSnapshot, LevelSnapshot, OrderBook, RestingOrderView, SubmitOutcome};
 pub use calendar::Market;
 pub use decimal::{FixedDec, DECIMALS, SCALE};
 pub use error::{EngineError, RiskViolation};

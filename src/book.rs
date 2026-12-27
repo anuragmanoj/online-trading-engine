@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::decimal::FixedDec;
 use crate::error::EngineError;
-use crate::{Fill, Order, OrderKind, Side, SymbolId};
+use crate::{Fill, Order, OrderKind, Side, StpPolicy, SymbolId};
 
 /// Contiguous arena entry representing a single resting order.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -623,5 +623,233 @@ impl OrderBook {
             }
         }
         self.submit_basic(order, next_seq)
+    }
+}
+
+/// Outcome returned when submitting an order to an `OrderBook`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SubmitOutcome {
+    pub fills: Vec<Fill>,
+    pub canceled_orders: Vec<u64>,
+    pub rested_qty: FixedDec,
+}
+
+impl OrderBook {
+    /// Pre-scans opposite liquidity accounting for STP policy without mutating state.
+    pub fn available_qty_with_stp(
+        &self,
+        order: &Order,
+        stp: StpPolicy,
+    ) -> Result<FixedDec, EngineError> {
+        let mut total = FixedDec::ZERO;
+        let mut scan_level = |price: FixedDec, lvl: &PriceLevel| -> Result<bool, EngineError> {
+            if !Self::price_crosses(order.side, order.kind, order.price, price) {
+                return Ok(false);
+            }
+            for entry in lvl.queue.iter().copied() {
+                if !self.is_entry_live(entry) {
+                    continue;
+                }
+                let slot = &self.arena[entry.slot_idx];
+                if slot.account_id == order.account_id {
+                    match stp {
+                        StpPolicy::None => {}
+                        StpPolicy::CancelNewest => return Ok(false),
+                        StpPolicy::CancelOldest => continue,
+                    }
+                }
+                total = total
+                    .checked_add(slot.qty)
+                    .ok_or(EngineError::ArithmeticOverflow)?;
+                if total >= order.qty {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        match order.side {
+            Side::Bid => {
+                for (price, lvl) in &self.asks {
+                    if !scan_level(*price, lvl)? {
+                        break;
+                    }
+                }
+            }
+            Side::Ask => {
+                for (Reverse(price), lvl) in &self.bids {
+                    if !scan_level(*price, lvl)? {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Submits a validated order with explicit self-trade prevention policy.
+    pub fn submit_with_stp(
+        &mut self,
+        order: &Order,
+        stp: StpPolicy,
+        next_seq: &mut u64,
+    ) -> Result<SubmitOutcome, EngineError> {
+        order.validate()?;
+        if order.symbol != self.symbol {
+            return Err(EngineError::InvalidOrder(format!(
+                "order symbol {} does not match book {}",
+                order.symbol, self.symbol
+            )));
+        }
+        if self.id_to_slot.contains_key(&order.id) {
+            return Err(EngineError::DuplicateOrderId(order.id));
+        }
+        if order.kind == OrderKind::Fok {
+            let avail = self.available_qty_with_stp(order, stp)?;
+            if avail < order.qty {
+                return Err(EngineError::FokRejected(order.id));
+            }
+        }
+        self.preflight_seq(order, *next_seq)?;
+
+        let mut remaining = order.qty;
+        let mut outcome = SubmitOutcome::default();
+        let mut cancel_incoming = false;
+
+        while remaining.is_positive() {
+            let best_price = match order.side {
+                Side::Bid => self.asks.keys().next().copied(),
+                Side::Ask => self.bids.keys().next().map(|Reverse(p)| *p),
+            };
+            let Some(resting_price) = best_price else {
+                break;
+            };
+            if !Self::price_crosses(order.side, order.kind, order.price, resting_price) {
+                break;
+            }
+            let entry = {
+                let arena = &self.arena;
+                let level = match order.side {
+                    Side::Bid => self.asks.get_mut(&resting_price),
+                    Side::Ask => self.bids.get_mut(&Reverse(resting_price)),
+                };
+                let Some(lvl) = level else { break };
+                let mut found = None;
+                while let Some(front) = lvl.queue.front().copied() {
+                    if Self::entry_live(arena, front) {
+                        found = Some(front);
+                        break;
+                    }
+                    lvl.queue.pop_front();
+                }
+                found
+            };
+            let Some(front) = entry else {
+                match order.side {
+                    Side::Bid => {
+                        self.asks.remove(&resting_price);
+                    }
+                    Side::Ask => {
+                        self.bids.remove(&Reverse(resting_price));
+                    }
+                }
+                continue;
+            };
+
+            let (maker_order_id, maker_account_id, maker_qty) = {
+                let slot = &self.arena[front.slot_idx];
+                (slot.order_id, slot.account_id, slot.qty)
+            };
+
+            if maker_account_id == order.account_id {
+                match stp {
+                    StpPolicy::None => {}
+                    StpPolicy::CancelNewest => {
+                        outcome.canceled_orders.push(order.id);
+                        cancel_incoming = true;
+                        break;
+                    }
+                    StpPolicy::CancelOldest => {
+                        self.cancel(maker_order_id)?;
+                        outcome.canceled_orders.push(maker_order_id);
+                        continue;
+                    }
+                }
+            }
+
+            let fill_qty = remaining.min(maker_qty);
+            remaining = remaining
+                .checked_sub(fill_qty)
+                .ok_or(EngineError::ArithmeticOverflow)?;
+            let seq = *next_seq;
+            *next_seq = next_seq
+                .checked_add(1)
+                .ok_or(EngineError::ArithmeticOverflow)?;
+            self.last_trade_price = Some(resting_price);
+
+            outcome.fills.push(Fill {
+                seq,
+                symbol: self.symbol.clone(),
+                maker_order_id,
+                taker_order_id: order.id,
+                maker_account_id,
+                taker_account_id: order.account_id,
+                taker_side: order.side,
+                price: resting_price,
+                qty: fill_qty,
+                ts_ns: order.ts_ns,
+            });
+
+            let exhausted = {
+                let slot = &mut self.arena[front.slot_idx];
+                slot.qty = slot
+                    .qty
+                    .checked_sub(fill_qty)
+                    .ok_or(EngineError::ArithmeticOverflow)?;
+                if slot.qty.is_zero() {
+                    slot.active = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            let remove_level = {
+                let lvl = match order.side {
+                    Side::Bid => self.asks.get_mut(&resting_price),
+                    Side::Ask => self.bids.get_mut(&Reverse(resting_price)),
+                };
+                if let Some(lvl) = lvl {
+                    lvl.total_qty = lvl
+                        .total_qty
+                        .checked_sub(fill_qty)
+                        .ok_or(EngineError::ArithmeticOverflow)?;
+                    if exhausted {
+                        lvl.queue.pop_front();
+                    }
+                    lvl.total_qty.is_zero() || lvl.queue.is_empty()
+                } else {
+                    false
+                }
+            };
+            if exhausted {
+                self.id_to_slot.remove(&maker_order_id);
+                self.free_list.push(front.slot_idx);
+            }
+            if remove_level {
+                match order.side {
+                    Side::Bid => {
+                        self.asks.remove(&resting_price);
+                    }
+                    Side::Ask => {
+                        self.bids.remove(&Reverse(resting_price));
+                    }
+                }
+            }
+        }
+
+        if !cancel_incoming && remaining.is_positive() && order.kind == OrderKind::Limit {
+            self.rest_order(order, remaining)?;
+            outcome.rested_qty = remaining;
+        }
+        Ok(outcome)
     }
 }
