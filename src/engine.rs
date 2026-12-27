@@ -140,13 +140,8 @@ impl Engine {
         let mut seq_cursor = self.next_seq;
         let outcome = book.submit_with_stp(order, self.config.stp_policy, &mut seq_cursor)?;
 
-        // Stage ledger updates on a clone only when fills exist so errors stay atomic.
         if !outcome.fills.is_empty() {
-            let mut staged = self.ledger.clone();
-            for fill in &outcome.fills {
-                staged.apply_fill(fill)?;
-            }
-            self.ledger = staged;
+            self.ledger.apply_fills_atomic(&outcome.fills)?;
         }
         self.next_seq = seq_cursor;
         if self.config.enforce_monotonic_ts {

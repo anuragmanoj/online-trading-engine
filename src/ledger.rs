@@ -95,6 +95,12 @@ pub struct Ledger {
     fill_count: u64,
 }
 
+struct LegSnapshot {
+    cash: FixedDec,
+    realized_pnl: FixedDec,
+    pos: Option<Position>,
+}
+
 impl Ledger {
     pub fn new(default_initial_cash: FixedDec) -> Self {
         Self {
@@ -144,20 +150,98 @@ impl Ledger {
         Ok(true)
     }
 
+    /// Applies a batch of fills atomically using a per-leg undo log (no full-ledger clone).
+    pub fn apply_fills_atomic(&mut self, fills: &[Fill]) -> Result<(), EngineError> {
+        let orig_fill_count = self.fill_count;
+        let mut leg_undo: Vec<(u64, SymbolId, Option<LegSnapshot>)> =
+            Vec::with_capacity(fills.len() * 2);
+        let mut mark_undo: Vec<(SymbolId, Option<FixedDec>)> = Vec::with_capacity(fills.len());
+
+        let mut res = Ok(());
+        for fill in fills {
+            let (buy_acct, sell_acct) = match fill.taker_side {
+                Side::Bid => (fill.taker_account_id, fill.maker_account_id),
+                Side::Ask => (fill.maker_account_id, fill.taker_account_id),
+            };
+            let prev_buy = self.snapshot_leg(buy_acct, &fill.symbol);
+            if let Err(err) =
+                self.apply_leg(buy_acct, &fill.symbol, Side::Bid, fill.qty, fill.price)
+            {
+                leg_undo.push((buy_acct, fill.symbol.clone(), prev_buy));
+                res = Err(err);
+                break;
+            }
+            leg_undo.push((buy_acct, fill.symbol.clone(), prev_buy));
+
+            let prev_sell = self.snapshot_leg(sell_acct, &fill.symbol);
+            if let Err(err) =
+                self.apply_leg(sell_acct, &fill.symbol, Side::Ask, fill.qty, fill.price)
+            {
+                leg_undo.push((sell_acct, fill.symbol.clone(), prev_sell));
+                res = Err(err);
+                break;
+            }
+            leg_undo.push((sell_acct, fill.symbol.clone(), prev_sell));
+
+            let prev_mark = self.mark_prices.insert(fill.symbol.clone(), fill.price);
+            mark_undo.push((fill.symbol.clone(), prev_mark));
+            match self.fill_count.checked_add(1) {
+                Some(n) => self.fill_count = n,
+                None => {
+                    res = Err(EngineError::ArithmeticOverflow);
+                    break;
+                }
+            }
+        }
+
+        if res.is_err() {
+            self.fill_count = orig_fill_count;
+            for (sym, prev_mark) in mark_undo.into_iter().rev() {
+                match prev_mark {
+                    Some(p) => {
+                        self.mark_prices.insert(sym, p);
+                    }
+                    None => {
+                        self.mark_prices.remove(&sym);
+                    }
+                }
+            }
+            for (acct_id, sym, prev_leg) in leg_undo.into_iter().rev() {
+                match prev_leg {
+                    None => {
+                        self.accounts.remove(&acct_id);
+                    }
+                    Some(prev) => {
+                        if let Some(acct) = self.accounts.get_mut(&acct_id) {
+                            acct.cash = prev.cash;
+                            acct.realized_pnl = prev.realized_pnl;
+                            match prev.pos {
+                                Some(p) => {
+                                    acct.positions.insert(sym, p);
+                                }
+                                None => {
+                                    acct.positions.remove(&sym);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        res
+    }
+
+    fn snapshot_leg(&self, account_id: u64, symbol: &SymbolId) -> Option<LegSnapshot> {
+        self.accounts.get(&account_id).map(|acct| LegSnapshot {
+            cash: acct.cash,
+            realized_pnl: acct.realized_pnl,
+            pos: acct.positions.get(symbol).cloned(),
+        })
+    }
+
     /// Applies both maker and taker legs of a fill atomically and updates the mark price.
     pub fn apply_fill(&mut self, fill: &Fill) -> Result<(), EngineError> {
-        let (buy_acct, sell_acct) = match fill.taker_side {
-            Side::Bid => (fill.taker_account_id, fill.maker_account_id),
-            Side::Ask => (fill.maker_account_id, fill.taker_account_id),
-        };
-        self.apply_leg(buy_acct, &fill.symbol, Side::Bid, fill.qty, fill.price)?;
-        self.apply_leg(sell_acct, &fill.symbol, Side::Ask, fill.qty, fill.price)?;
-        self.mark_prices.insert(fill.symbol.clone(), fill.price);
-        self.fill_count = self
-            .fill_count
-            .checked_add(1)
-            .ok_or(EngineError::ArithmeticOverflow)?;
-        Ok(())
+        self.apply_fills_atomic(std::slice::from_ref(fill))
     }
 
     fn apply_leg(
