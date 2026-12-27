@@ -3,13 +3,15 @@
 pub mod book;
 pub mod calendar;
 pub mod decimal;
+pub mod engine;
 pub mod error;
 pub mod ledger;
 pub mod risk;
 
-pub use book::{BookSnapshot, LevelSnapshot, OrderBook, RestingOrderView};
+pub use book::{BookSnapshot, LevelSnapshot, OrderBook, RestingOrderView, SubmitOutcome};
 pub use calendar::Market;
 pub use decimal::{FixedDec, DECIMALS, SCALE};
+pub use engine::{Engine, EngineConfig, EngineSnapshot};
 pub use error::{EngineError, RiskViolation};
 pub use ledger::{sha256_hex, AccountState, Ledger, Position};
 pub use risk::{RiskConfig, RiskManager};
