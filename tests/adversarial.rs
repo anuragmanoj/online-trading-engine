@@ -303,9 +303,12 @@ fn engine_determinism_overflow_rollback_and_kill_switch_invariants() {
         engine.submit(&overflow_mkt_bid).unwrap_err(),
         EngineError::ArithmeticOverflow
     );
+    let sym = SymbolId::new("AAPL").unwrap();
     assert_eq!(engine.snapshot().state_hash, hash_before);
-    assert!(engine
-        .book(&SymbolId::new("AAPL").unwrap())
-        .unwrap()
-        .is_order_active(10));
+    assert!(engine.book(&sym).unwrap().is_order_active(10));
+    assert!(engine.book(&sym).unwrap().has_high_magnitude());
+
+    // Canceling the last high-magnitude resting order restores the fast path.
+    assert_eq!(engine.cancel(10, Some(3)).unwrap(), FixedDec::ONE);
+    assert!(!engine.book(&sym).unwrap().has_high_magnitude());
 }
