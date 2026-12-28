@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use online_trading_engine::json::{
     format_cancel_ok, format_error, format_kill_switch_ok, format_reset_ok, format_snapshot_ok,
-    format_submit_ok, json_escape, parse_command, Command,
+    format_submit_ok, json_escape, parse_command, Command, MAX_JSON_BYTES,
 };
 use online_trading_engine::wire_bin;
 use online_trading_engine::{
@@ -143,19 +143,82 @@ fn fail_closed(writer: &mut impl Write, err: &EngineError) -> ! {
     process::exit(1);
 }
 
+enum BoundedLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedLine> {
+    buf.clear();
+    let mut oversized = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if oversized {
+                return Ok(BoundedLine::TooLong);
+            }
+            return Ok(if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line
+            });
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(available.len(), |i| i + 1);
+        if !oversized {
+            if buf.len() + take > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&available[..take]);
+            }
+        }
+        reader.consume(take);
+        if newline_pos.is_some() {
+            return Ok(if oversized {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line
+            });
+        }
+    }
+}
+
 fn run_ndjson_stream_io(
     engine: &mut Engine,
     reader: &mut impl BufRead,
     writer: &mut impl Write,
     batch: bool,
 ) -> io::Result<()> {
-    let mut line = String::new();
+    let mut raw_line = Vec::new();
     loop {
-        line.clear();
-        let bytes = reader.read_line(&mut line)?;
-        if bytes == 0 {
-            break;
+        match read_bounded_line(reader, &mut raw_line, MAX_JSON_BYTES + 2)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                let err =
+                    EngineError::ProtocolError("ndjson line exceeds maximum byte size".to_string());
+                write_line_io(writer, &format_error(&err), !batch)?;
+                continue;
+            }
+            BoundedLine::Line => {}
         }
+        let line = match std::str::from_utf8(&raw_line) {
+            Ok(s) => s,
+            Err(_) => {
+                let err = EngineError::ProtocolError("invalid utf-8 in ndjson line".to_string());
+                write_line_io(writer, &format_error(&err), !batch)?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

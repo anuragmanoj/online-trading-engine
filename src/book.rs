@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::decimal::FixedDec;
 use crate::error::EngineError;
+use crate::ledger::SAFE_ORDER_MAG;
 use crate::{Fill, Order, OrderKind, Side, StpPolicy, SymbolId};
 
 /// Contiguous arena entry representing a single resting order.
@@ -68,6 +69,7 @@ pub struct OrderBook {
     id_to_slot: HashMap<u64, usize>,
     next_generation: u64,
     last_trade_price: Option<FixedDec>,
+    high_magnitude: bool,
 }
 
 impl OrderBook {
@@ -81,7 +83,12 @@ impl OrderBook {
             id_to_slot: HashMap::new(),
             next_generation: 1,
             last_trade_price: None,
+            high_magnitude: false,
         }
+    }
+
+    pub fn has_high_magnitude(&self) -> bool {
+        self.high_magnitude
     }
 
     pub fn symbol(&self) -> &SymbolId {
@@ -228,6 +235,12 @@ impl OrderBook {
         };
         level.total_qty = new_total;
         level.queue.push_back(entry);
+        if order.price.raw().unsigned_abs() > SAFE_ORDER_MAG
+            || qty.raw().unsigned_abs() > SAFE_ORDER_MAG
+            || new_total.raw().unsigned_abs() > SAFE_ORDER_MAG
+        {
+            self.high_magnitude = true;
+        }
         Ok(())
     }
 
