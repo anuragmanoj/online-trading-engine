@@ -89,7 +89,7 @@ impl AccountState {
 /// Threshold above which a value triggers book backup before settlement.
 const SAFE_LEDGER_MAG: u128 = (i128::MAX as u128) / 8;
 /// Order magnitude threshold above which `qty * price` may exceed safe headroom.
-const SAFE_ORDER_MAG: u128 = 10_000_000_000_000_000_000_000; // 10^22 raw (10^14 whole units)
+pub(crate) const SAFE_ORDER_MAG: u128 = 1_000_000_000_000_000_000; // 10^18 raw (10^10 whole units)
 
 /// Double-entry paper ledger maintaining cash, positions, VWAP cost basis, and PnL.
 #[derive(Clone, Debug)]

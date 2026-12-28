@@ -138,13 +138,14 @@ impl Engine {
             .check_order(notional, projected_abs_pos, total_pnl)?;
 
         let book_existed = self.books.contains_key(&order.symbol);
-        let active_upper = self
+        let (active_upper, book_high_mag) = self
             .books
             .get(&order.symbol)
-            .map_or(0, |b| b.active_orders());
-        let book_backup = if self
-            .ledger
-            .needs_book_backup(active_upper, order.qty, order.price)
+            .map_or((0, false), |b| (b.active_orders(), b.has_high_magnitude()));
+        let book_backup = if book_high_mag
+            || self
+                .ledger
+                .needs_book_backup(active_upper, order.qty, order.price)
         {
             self.books.get(&order.symbol).cloned()
         } else {
@@ -155,7 +156,17 @@ impl Engine {
             .entry(order.symbol.clone())
             .or_insert_with(|| OrderBook::new(order.symbol.clone()));
         let mut seq_cursor = self.next_seq;
-        let outcome = book.submit_with_stp(order, self.config.stp_policy, &mut seq_cursor)?;
+        let outcome = match book.submit_with_stp(order, self.config.stp_policy, &mut seq_cursor) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Some(prev_book) = book_backup {
+                    self.books.insert(order.symbol.clone(), prev_book);
+                } else if !book_existed {
+                    self.books.remove(&order.symbol);
+                }
+                return Err(err);
+            }
+        };
 
         if !outcome.fills.is_empty() {
             if let Err(err) = self.ledger.apply_fills_atomic(&outcome.fills) {

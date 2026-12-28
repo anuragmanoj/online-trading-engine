@@ -9,6 +9,11 @@ use crate::error::EngineError;
 use crate::{Fill, Order, OrderKind, Side, SymbolId};
 
 const MAX_DEPTH: usize = 32;
+pub const MAX_JSON_BYTES: usize = 64 * 1024;
+const MAX_STRING_LEN: usize = 4096;
+const MAX_NUMBER_LEN: usize = 64;
+const MAX_OBJECT_KEYS: usize = 64;
+const MAX_ARRAY_LEN: usize = 1024;
 
 /// Parsed JSON value storing numbers as exact raw text to avoid floating-point loss.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,6 +111,11 @@ impl<'a> Parser<'a> {
             return Ok(JsonValue::Object(map));
         }
         loop {
+            if map.len() >= MAX_OBJECT_KEYS {
+                return Err(EngineError::ProtocolError(
+                    "json object key limit exceeded".to_string(),
+                ));
+            }
             self.skip_ws();
             let key = self.parse_string()?;
             if map.contains_key(&key) {
@@ -151,6 +161,11 @@ impl<'a> Parser<'a> {
             return Ok(JsonValue::Array(items));
         }
         loop {
+            if items.len() >= MAX_ARRAY_LEN {
+                return Err(EngineError::ProtocolError(
+                    "json array length limit exceeded".to_string(),
+                ));
+            }
             items.push(self.parse_value()?);
             self.skip_ws();
             match self.peek() {
@@ -176,6 +191,11 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let mut out = String::new();
         while let Some(b) = self.peek() {
+            if out.len() > MAX_STRING_LEN {
+                return Err(EngineError::ProtocolError(
+                    "json string length limit exceeded".to_string(),
+                ));
+            }
             self.pos += 1;
             match b {
                 b'"' => return Ok(out),
@@ -306,6 +326,11 @@ impl<'a> Parser<'a> {
                 "scientific notation is rejected for exact decimal fidelity".to_string(),
             ));
         }
+        if self.pos - start > MAX_NUMBER_LEN {
+            return Err(EngineError::ProtocolError(
+                "json number token length limit exceeded".to_string(),
+            ));
+        }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| EngineError::ProtocolError("invalid number bytes".to_string()))?;
         Ok(s.to_string())
@@ -314,6 +339,11 @@ impl<'a> Parser<'a> {
 
 /// Parses a single JSON line strictly rejecting trailing garbage.
 pub fn parse_json(line: &str) -> Result<JsonValue, EngineError> {
+    if line.len() > MAX_JSON_BYTES {
+        return Err(EngineError::ProtocolError(
+            "json payload exceeds maximum byte length".to_string(),
+        ));
+    }
     let mut parser = Parser::new(line);
     let val = parser.parse_value()?;
     parser.skip_ws();

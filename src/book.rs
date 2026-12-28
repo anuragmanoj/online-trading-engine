@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::decimal::FixedDec;
 use crate::error::EngineError;
+use crate::ledger::SAFE_ORDER_MAG;
 use crate::{Fill, Order, OrderKind, Side, StpPolicy, SymbolId};
 
 /// Contiguous arena entry representing a single resting order.
@@ -68,6 +69,8 @@ pub struct OrderBook {
     id_to_slot: HashMap<u64, usize>,
     next_generation: u64,
     last_trade_price: Option<FixedDec>,
+    high_mag_orders: usize,
+    high_mag_levels: usize,
 }
 
 impl OrderBook {
@@ -81,7 +84,23 @@ impl OrderBook {
             id_to_slot: HashMap::new(),
             next_generation: 1,
             last_trade_price: None,
+            high_mag_orders: 0,
+            high_mag_levels: 0,
         }
+    }
+
+    #[inline]
+    fn is_high_mag_val(v: FixedDec) -> bool {
+        v.raw().unsigned_abs() > SAFE_ORDER_MAG
+    }
+
+    #[inline]
+    fn is_high_mag_order(price: FixedDec, qty: FixedDec) -> bool {
+        Self::is_high_mag_val(price) || Self::is_high_mag_val(qty)
+    }
+
+    pub fn has_high_magnitude(&self) -> bool {
+        self.high_mag_orders > 0 || self.high_mag_levels > 0
     }
 
     pub fn symbol(&self) -> &SymbolId {
@@ -228,6 +247,12 @@ impl OrderBook {
         };
         level.total_qty = new_total;
         level.queue.push_back(entry);
+        if Self::is_high_mag_order(order.price, qty) {
+            self.high_mag_orders += 1;
+        }
+        if !Self::is_high_mag_val(current_total) && Self::is_high_mag_val(new_total) {
+            self.high_mag_levels += 1;
+        }
         Ok(())
     }
 
@@ -483,38 +508,49 @@ impl OrderBook {
                 ts_ns: order.ts_ns,
             });
 
-            let exhausted = {
+            let (exhausted, dropped_hi_order) = {
                 let slot = &mut self.arena[front.slot_idx];
+                let was_hi = Self::is_high_mag_order(resting_price, slot.qty);
                 slot.qty = slot
                     .qty
                     .checked_sub(fill_qty)
                     .ok_or(EngineError::ArithmeticOverflow)?;
-                if slot.qty.is_zero() {
+                let ex = if slot.qty.is_zero() {
                     slot.active = false;
                     true
                 } else {
                     false
-                }
+                };
+                let now_hi = !ex && Self::is_high_mag_order(resting_price, slot.qty);
+                (ex, was_hi && !now_hi)
             };
+            if dropped_hi_order {
+                self.high_mag_orders = self.high_mag_orders.saturating_sub(1);
+            }
 
-            let remove_level = {
+            let (remove_level, dropped_hi_level) = {
                 let lvl = match order.side {
                     Side::Bid => self.asks.get_mut(&resting_price),
                     Side::Ask => self.bids.get_mut(&Reverse(resting_price)),
                 };
                 if let Some(lvl) = lvl {
+                    let was_hi = Self::is_high_mag_val(lvl.total_qty);
                     lvl.total_qty = lvl
                         .total_qty
                         .checked_sub(fill_qty)
                         .ok_or(EngineError::ArithmeticOverflow)?;
+                    let dropped = was_hi && !Self::is_high_mag_val(lvl.total_qty);
                     if exhausted {
                         lvl.queue.pop_front();
                     }
-                    lvl.total_qty.is_zero() || lvl.queue.is_empty()
+                    (lvl.total_qty.is_zero() || lvl.queue.is_empty(), dropped)
                 } else {
-                    false
+                    (false, false)
                 }
             };
+            if dropped_hi_level {
+                self.high_mag_levels = self.high_mag_levels.saturating_sub(1);
+            }
 
             if exhausted {
                 self.id_to_slot.remove(&maker_order_id);
@@ -548,29 +584,37 @@ impl OrderBook {
         slot.active = false;
         slot.qty = FixedDec::ZERO;
         self.free_list.push(slot_idx);
+        if Self::is_high_mag_order(price, canceled_qty) {
+            self.high_mag_orders = self.high_mag_orders.saturating_sub(1);
+        }
 
-        let remove_level = {
+        let (remove_level, dropped_hi_level) = {
             let arena = &self.arena;
             let lvl = match side {
                 Side::Bid => self.bids.get_mut(&Reverse(price)),
                 Side::Ask => self.asks.get_mut(&price),
             };
             if let Some(lvl) = lvl {
+                let was_hi = Self::is_high_mag_val(lvl.total_qty);
                 lvl.total_qty = lvl
                     .total_qty
                     .checked_sub(canceled_qty)
                     .ok_or(EngineError::ArithmeticOverflow)?;
+                let dropped = was_hi && !Self::is_high_mag_val(lvl.total_qty);
                 while let Some(front) = lvl.queue.front().copied() {
                     if Self::entry_live(arena, front) {
                         break;
                     }
                     lvl.queue.pop_front();
                 }
-                lvl.total_qty.is_zero() || lvl.queue.is_empty()
+                (lvl.total_qty.is_zero() || lvl.queue.is_empty(), dropped)
             } else {
-                false
+                (false, false)
             }
         };
+        if dropped_hi_level {
+            self.high_mag_levels = self.high_mag_levels.saturating_sub(1);
+        }
 
         if remove_level {
             match side {
@@ -790,37 +834,48 @@ impl OrderBook {
                 ts_ns: order.ts_ns,
             });
 
-            let exhausted = {
+            let (exhausted, dropped_hi_order) = {
                 let slot = &mut self.arena[front.slot_idx];
+                let was_hi = Self::is_high_mag_order(resting_price, slot.qty);
                 slot.qty = slot
                     .qty
                     .checked_sub(fill_qty)
                     .ok_or(EngineError::ArithmeticOverflow)?;
-                if slot.qty.is_zero() {
+                let ex = if slot.qty.is_zero() {
                     slot.active = false;
                     true
                 } else {
                     false
-                }
+                };
+                let now_hi = !ex && Self::is_high_mag_order(resting_price, slot.qty);
+                (ex, was_hi && !now_hi)
             };
-            let remove_level = {
+            if dropped_hi_order {
+                self.high_mag_orders = self.high_mag_orders.saturating_sub(1);
+            }
+            let (remove_level, dropped_hi_level) = {
                 let lvl = match order.side {
                     Side::Bid => self.asks.get_mut(&resting_price),
                     Side::Ask => self.bids.get_mut(&Reverse(resting_price)),
                 };
                 if let Some(lvl) = lvl {
+                    let was_hi = Self::is_high_mag_val(lvl.total_qty);
                     lvl.total_qty = lvl
                         .total_qty
                         .checked_sub(fill_qty)
                         .ok_or(EngineError::ArithmeticOverflow)?;
+                    let dropped = was_hi && !Self::is_high_mag_val(lvl.total_qty);
                     if exhausted {
                         lvl.queue.pop_front();
                     }
-                    lvl.total_qty.is_zero() || lvl.queue.is_empty()
+                    (lvl.total_qty.is_zero() || lvl.queue.is_empty(), dropped)
                 } else {
-                    false
+                    (false, false)
                 }
             };
+            if dropped_hi_level {
+                self.high_mag_levels = self.high_mag_levels.saturating_sub(1);
+            }
             if exhausted {
                 self.id_to_slot.remove(&maker_order_id);
                 self.free_list.push(front.slot_idx);

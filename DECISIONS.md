@@ -48,3 +48,10 @@
 - **Summary:** Add a zero-dependency, `#![forbid(unsafe_code)]` fixed-width binary event codec (`src/wire_bin.rs`: 8-byte header with `OTEB` magic, version `1`, and frame size `80`; 80-byte little-endian records with checked `i128` `FixedDec` decoding and fail-closed `paper: u8 != 1 -> LiveExecutionForbiddenError`) exposed via `--binary` and `--bench-native` CLI modes.
 - **Rationale:** Removes per-order JSON parsing and stdout pipe formatting overhead so callers and benchmarks can measure both compact binary-wire subprocess throughput and pure in-engine L3 matching throughput (`engine_elapsed_ns`) while keeping NYSE DST calendar checks, pre-trade risk guards, atomic ledger accounting, and byte-identical canonical SHA-256 parity with NDJSON and Python.
 - **Alternatives considered:** External binary serialization crates (`bincode`, `prost`, `flatbuffers`, rejected under ADR-001 zero-dependency rule) or variable-length TLV frames (rejected because fixed 80-byte naturally aligned frames simplify strict zero-padding validation and eliminate framing ambiguity).
+
+## ADR-008: v0.2 Adversarial Hardening & Bounded Wire Parsing
+- **Status:** Accepted
+- **Date:** 2026-12-28
+- **Summary:** Enforce explicit byte, string, numeric token, object-key, and array-length caps in `src/json.rs` alongside a bounded line reader in `src/main.rs`, and track high-magnitude resting orders in `OrderBook` so `Engine::submit()` always restores book state on mid-submit or ledger overflow.
+- **Rationale:** Prevents unbounded heap allocation from hostile NDJSON lines or tokens and closes the edge case where a high-magnitude resting order matched by a low-price or market order could overflow ledger settlement without a book backup.
+- **Alternatives considered:** Cloning the entire `OrderBook` unconditionally on every order (rejected for hot-path throughput regression) or relying on `BufRead::read_line` (rejected due to unbounded allocation on newline-free input).
